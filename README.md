@@ -27,6 +27,7 @@ While it is a line it uses no measurable processor time.
 | **Batteries** | Wireless mice, headphones, controllers and your laptop. The line turns orange when one is low. |
 | **Screen time** | Today and the last 7 days, in front and in the background. |
 | **File shelf** | Drop files on the line, drag them out somewhere else. |
+| **Mail codes** | A verification code lands in your inbox, the bar shows it, one click copies it. Gmail, iCloud, Yahoo, Yandex and other IMAP mail, with an app password. |
 | **Send to phone** | Scan a QR code and download the files on the shelf over your own Wi-Fi, or send files back. Nothing leaves your network. |
 | **Convert** | Video, sound, pictures and GIFs, using [FFmpeg](https://ffmpeg.org) if you have it. |
 | **Blender** | The line fills up while a render runs, and tells you when it is done. |
@@ -70,9 +71,11 @@ a brand is one function in [`src/devices.rs`](src/devices.rs).
 
 ## Privacy
 
-PCBar goes online for one thing only, and only if you set it up: sending your
-finished lessons to your own Notion. The token for that is kept in Windows
-Credential Manager. What it keeps stays in its own folder: settings, the
+PCBar goes online for two things only, and only if you set them up: sending your
+finished lessons to your own Notion, and watching your inbox for verification
+codes. The inbox is opened read-only over an encrypted connection straight to
+your mail provider, mails are checked in memory and never saved. The token and
+the app password are kept in Windows Credential Manager. What it keeps stays in its own folder: settings, the
 list of file names for search, screen time, the shelf, and the last things you
 opened. Delete the folder and it is all gone.
 

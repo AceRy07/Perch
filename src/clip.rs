@@ -202,7 +202,7 @@ pub fn read(hwnd: HWND) -> Option<Raw> {
         }
         if let Some(t) = text() {
             // Anahtar geçmişte durmasın.
-            let fits = !t.trim().is_empty() && t.len() <= LONGEST && !crate::notion::is_key(&t);
+            let fits = !t.trim().is_empty() && t.len() <= LONGEST && !crate::notion::is_key(&t) && !crate::mail::is_app_password(&t);
             return fits.then_some(Raw::Ready(Data::Text(t)));
         }
         if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
@@ -339,6 +339,25 @@ fn dib(png: &[u8]) -> Option<Vec<u8>> {
         // Eski programlar satırları aşağıdan yukarı bekler.
         top_down.chunks_exact(row).rev().for_each(|r| out.extend_from_slice(r));
         Some(out)
+    }
+}
+
+/// Kısa ömürlü gizli bir metin: hiçbir pano geçmişine ve buluta girmez.
+pub fn write_secret(hwnd: HWND, text: &str) -> bool {
+    unsafe {
+        let Some(_open) = Opened::new(hwnd) else { return false };
+        if EmptyClipboard().is_err() {
+            return false;
+        }
+        give(CF_UNICODETEXT.0 as u32, &wide_bytes(text));
+        for name in [
+            w!("ExcludeClipboardContentFromMonitorProcessing"),
+            w!("CanIncludeInClipboardHistory"),
+            w!("CanUploadToCloudClipboard"),
+        ] {
+            give(RegisterClipboardFormatW(name), &0u32.to_le_bytes());
+        }
+        true
     }
 }
 

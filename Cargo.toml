@@ -23,6 +23,8 @@ features = [
     "Security_Cryptography",
     "Storage_Streams",
     "Media_Control",
+    "Networking",
+    "Networking_Sockets",
     "Win32_Devices_Bluetooth",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",

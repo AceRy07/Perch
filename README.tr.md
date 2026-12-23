@@ -25,6 +25,7 @@ halindeyken ölçülebilir bir işlemci yükü yok.
 | **Piller** | Kablosuz mouse, kulaklık, kumanda ve dizüstü. Biri azalınca çizgi turuncu olur. |
 | **Ekran süresi** | Bugün ve son 7 gün, önde ve arkada. |
 | **Dosya rafı** | Dosyayı çizgiye bırak, başka yerde geri al. |
+| **Mail kodu** | Mailine doğrulama kodu gelince barda görünür, tek tıkla kopyalanır. Gmail, iCloud, Yahoo, Yandex ve diğer IMAP postaları, uygulama şifresiyle. |
 | **Telefona gönder** | QR kodu okut, raftaki dosyaları kendi Wi-Fi ağından indir ya da geri dosya yolla. Dosyalar ağından dışarı çıkmaz. |
 | **Dönüştür** | Video, ses, resim ve GIF; bilgisayarındaki [FFmpeg](https://ffmpeg.org) ile. |
 | **Blender** | Render sürerken çizgi dolar, bitince haber verir. |
@@ -54,7 +55,9 @@ cihazları hiçbir uygulama gösteremez.
 
 ## Gizlilik
 
-PCBar internete tek bir şey için, o da sen bağlarsan çıkar: biten derslerini
-kendi Notion'una yazmak için. Anahtarı Windows Kimlik Bilgisi Yöneticisi'nde
-durur. Ayarlar, arama için dosya adları, ekran süresi, raf ve
+PCBar internete iki şey için, onlar da sen bağlarsan çıkar: biten derslerini
+kendi Notion'una yazmak ve gelen kutunda doğrulama kodu beklemek. Posta kutusu
+salt okunur açılır, bağlantı şifrelidir ve doğrudan posta sağlayıcına gider;
+mailler bellekte taranır, kaydedilmez. Anahtar ve uygulama şifresi Windows
+Kimlik Bilgisi Yöneticisi'nde durur. Ayarlar, arama için dosya adları, ekran süresi, raf ve
 son açtıkların yalnızca kendi klasöründe durur.

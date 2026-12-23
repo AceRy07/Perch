@@ -11,6 +11,7 @@ use crate::island::Island;
 use crate::lang::{self, english, percent, t};
 use crate::logic::*;
 use crate::notion::{Fail, Status};
+use crate::mail;
 use crate::phone;
 use crate::plan::{Timer, Todo};
 use crate::report::{Calendar, Race, Report, WEEKS, month_name};
@@ -73,6 +74,12 @@ pub enum Action {
     ShelfAll,
     ShelfClear,
     ShelfMove(bool),
+    MailPage,
+    MailSite,
+    MailConnect,
+    MailLeave,
+    /// Son gelen doğrulama kodunu kopyalar.
+    MailCopy,
     PhonePage,
     PhoneOpen,
     /// Dosyayı gönderilenlere ekle veya çıkar.
@@ -269,6 +276,10 @@ pub struct View<'a> {
     pub week: bool,
     pub shelf: &'a [String],
     pub shelf_page: ShelfPage,
+    pub mail: &'a mail::Status,
+    pub mail_open: bool,
+    /// Son gelen doğrulama kodu.
+    pub code: Option<&'a str>,
     /// Telefon sayfasının adresi; ağ yoksa boş.
     pub phone_url: &'a str,
     pub phone: &'a phone::Status,
@@ -1351,7 +1362,16 @@ impl Renderer {
     fn clips(&self, v: &View, hits: &mut Vec<Hit>) {
         let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
         let look = self.look.get();
+        if v.mail_open {
+            return self.mail(v, hits);
+        }
         self.text(t("Pano geçmişi"), &self.fonts.header, Rect::new(x, y, 300.0, 26.0), look.muted, f);
+        let right = x + w - if v.clips.is_empty() { 0.0 } else { 82.0 };
+        self.pill(t("Mail kodu"), Action::MailPage, false, Rect::new(right - 92.0, y, 92.0, 26.0), v, hits);
+        if let Some(code) = v.code {
+            let r = Rect::new(right - 262.0, y, 162.0, 26.0);
+            self.pill(&format!("{} {code}", t("Kopyala:")), Action::MailCopy, true, r, v, hits);
+        }
         if v.clips.is_empty() {
             let hint = t("Kopyaladıkların burada listelenir. Tıklayınca yapışır.");
             let mid = v.shape.y + page_height(v.rows) / 2.0;
@@ -1649,6 +1669,61 @@ impl Renderer {
             }
         }
         let safe = t("Anahtar Windows'un kasasında saklanır, dosyaya yazılmaz.");
+        self.text(safe, &self.fonts.center, Rect::new(x, y + 306.0, w, 22.0), look.muted, f);
+    }
+
+    fn mail(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Mailden doğrulama kodu"), &self.fonts.header, Rect::new(x, y, 300.0, 26.0), look.muted, f);
+        self.pill(t("Geri"), Action::MailPage, false, Rect::new(x + w - 70.0, y, 70.0, 26.0), v, hits);
+        let about = t("Doğrulama kodu gelince barda görünür, tek tıkla kopyalanır.");
+        self.text(about, &self.fonts.body, Rect::new(x, y + 34.0, w, 24.0), look.text, f);
+        let on = !v.mail.address.is_empty();
+        let problem = v.mail.fail.as_ref().map(|p| match p {
+            mail::Fail::Offline if on => t("İnternet yok, gelince kendiliğinden bağlanır."),
+            mail::Fail::Offline => t("Bağlanılamadı. İnterneti kontrol edip yeniden dene."),
+            mail::Fail::Password => t("Şifre kabul edilmedi. Normal şifren değil, uygulama şifresi gerekiyor."),
+            mail::Fail::Address => t("Adres tanınmadı. Outlook ve Hotmail bu yolla bağlanmaz."),
+            mail::Fail::Vault => t("Şifre Windows'un kasasına yazılamadı."),
+        });
+        if on {
+            let r = Rect::new(x, y + 92.0, w, 28.0);
+            let state = problem.unwrap_or(t("Bağlı. Kod gelince burada ve barda görünür."));
+            self.text(state, &self.fonts.now, r, self.accent(v, 0.55), f);
+            self.text(&v.mail.address, &self.fonts.center, Rect { y: r.y + 34.0, h: 22.0, ..r }, look.muted, f);
+            if let Some(code) = v.code {
+                let r = Rect::new(x + 270.0, y + 164.0, 200.0, 34.0);
+                self.pill(&format!("{} {code}", t("Kopyala:")), Action::MailCopy, true, r, v, hits);
+            }
+            let r = Rect::new(x + 278.0, y + 214.0, 184.0, 34.0);
+            self.pill(t("Bağlantıyı kes"), Action::MailLeave, false, r, v, hits);
+        } else {
+            let steps = [
+                t("1. Google hesabında 2 Adımlı Doğrulama açık olmalı."),
+                t("2. Şifre sayfasını aç, ad olarak PCBar yaz, çıkan 16 harfi kopyala."),
+                t("3. Mail adresini ve o şifreyi buraya yaz. Normal şifreni yazma."),
+            ];
+            for (i, step) in steps.into_iter().enumerate() {
+                let r = Rect::new(x, y + 72.0 + i as f32 * 26.0, w - 190.0, 22.0);
+                self.text(step, &self.fonts.small, r, look.muted, f);
+            }
+            let r = Rect::new(x + w - 176.0, y + 70.0, 176.0, 28.0);
+            self.pill(t("Şifre sayfasını aç"), Action::MailSite, false, r, v, hits);
+            let half = Rect::new(x, y + 172.0, 362.0, 36.0);
+            self.form_field(0, half, t("Mail adresin"), false, v, hits);
+            self.form_field(1, Rect { x: x + 378.0, ..half }, t("Uygulama şifresi (16 harf)"), true, v, hits);
+            let r = Rect::new(x + 270.0, y + 224.0, 200.0, 34.0);
+            if v.mail.busy {
+                self.text(t("Bağlanıyor…"), &self.fonts.center, r, look.text, f);
+            } else {
+                self.pill(t("Bağla"), Action::MailConnect, true, r, v, hits);
+            }
+            if let Some(p) = problem.filter(|_| !v.mail.busy) {
+                self.text(p, &self.fonts.center, Rect::new(x, y + 268.0, w, 22.0), DANGER, f);
+            }
+        }
+        let safe = t("Şifre Windows'un kasasında durur. Mailler okundu sayılmaz, diske yazılmaz.");
         self.text(safe, &self.fonts.center, Rect::new(x, y + 306.0, w, 22.0), look.muted, f);
     }
 
@@ -2924,6 +2999,9 @@ mod tests {
             ("37-ada-gece", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("38-ada-firtina", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("39-ada-ilk", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("42-mail", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("43-mail-bagli", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("44-kod", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
             ("40-telefon", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("41-donustur", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("35-atla", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
@@ -3027,6 +3105,8 @@ mod tests {
             Island::new(&studied(&mixed(2), Outcome::Quit), None),
             Island::new(&studied(&[("Matematik", 8)], Outcome::Done), None),
         ];
+        let mailed = mail::Status { address: "ornek@gmail.com".into(), ..Default::default() };
+        let unmailed = mail::Status { fail: Some(mail::Fail::Password), ..Default::default() };
         let on_phone = phone::Status { met: true, sent: 1, now: Some(("tatil videosu.mp4".into(), 42)), ..Default::default() };
         let converting = convert::Status {
             file: r"D:\Videolar\tatil videosu.mp4".into(),
@@ -3086,7 +3166,7 @@ mod tests {
                 tab: match name {
                     "8-ara" => Tab::Search,
                     "9-sure" => Tab::Usage,
-                    "20-pano" => Tab::Clips,
+                    "20-pano" | "42-mail" | "43-mail-bagli" => Tab::Clips,
                     "21-araclar" => Tab::Tools,
                     "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" | "36-ada" | "37-ada-gece" | "38-ada-firtina" | "39-ada-ilk" => Tab::Focus,
                     "10-raf" | "11-raf-bos" | "40-telefon" | "41-donustur" => Tab::Shelf,
@@ -3123,6 +3203,9 @@ mod tests {
                     "41-donustur" => ShelfPage::Convert,
                     _ => ShelfPage::Files,
                 },
+                mail: if name == "43-mail-bagli" { &mailed } else { &unmailed },
+                mail_open: name.contains("-mail"),
+                code: (name == "43-mail-bagli").then_some("482913"),
                 phone_url: "http://192.168.1.34:51877/kX7mQ2vR9tBnW4sL/",
                 phone: &on_phone,
                 phone_skip: &shelf[1..2],
@@ -3160,7 +3243,11 @@ mod tests {
                 worked_today: 1680,
                 top_site: Some(("YouTube", 2700)),
                 blocked: Some("Discord · 2"),
-                ask: (name == "28-soru").then(|| (question.as_str(), t("İzin ver"), t("Yasakla"))),
+                ask: match name {
+                    "28-soru" => Some((question.as_str(), t("İzin ver"), t("Yasakla"))),
+                    "44-kod" => Some(("GitHub kodu: 048213", t("Kopyala"), t("Kapat"))),
+                    _ => None,
+                },
                 focus: match name {
                     "24-odak" | "35-atla" | "30-birakma" | "27-kurallar" | "25-cizgi-odak" | "26-serit-odak" => &studying,
                     "23-odak-plan" => &planned,
@@ -3193,9 +3280,10 @@ mod tests {
             }
             let has = |a: Action| hits.iter().any(|h| h.action == a);
             let told = v.notice.is_some() || v.ask.is_some();
-            assert_eq!(has(Action::Answer(false)), name == "28-soru", "{name}");
+            assert_eq!(has(Action::Answer(false)), ["28-soru", "44-kod"].contains(&name), "{name}");
             assert_eq!(has(Action::CalendarDay(155_506)), name == "31-takvim", "{name}");
             assert_eq!(has(Action::IslandPage), v.island.is_some() || ["23-odak-plan", "24-odak", "30-birakma", "35-atla"].contains(&name), "{name}");
+            assert_eq!((has(Action::MailConnect), has(Action::MailCopy)), (name == "42-mail", name == "43-mail-bagli"), "{name}");
             assert_eq!(has(Action::PhoneToggle(1)), name == "40-telefon", "{name}");
             assert_eq!((has(Action::Convert(Recipe::Mp3)), has(Action::ConvertStop)), (name == "41-donustur", name == "41-donustur"), "{name}");
             assert_eq!(has(Action::SkipYes), name == "35-atla", "{name}");

@@ -7,6 +7,7 @@ mod battery;
 mod blender;
 mod capture;
 mod clip;
+mod code;
 mod convert;
 mod cover;
 mod desks;
@@ -20,6 +21,7 @@ mod island;
 mod keeper;
 mod lang;
 mod logic;
+mod mail;
 mod media;
 mod notion;
 mod phone;
@@ -37,6 +39,7 @@ mod sound;
 mod stress;
 mod system;
 mod usage;
+mod vault;
 mod volume;
 
 use logic::*;
@@ -94,6 +97,10 @@ const WM_FOCUS: u32 = WM_APP + 10;
 const WM_NOTION: u32 = WM_APP + 11;
 const WM_SOUND_FILE: u32 = WM_APP + 12;
 const WM_SHELF: u32 = WM_APP + 13;
+const WM_MAIL: u32 = WM_APP + 14;
+const APP_PASSWORDS: &str = "https://myaccount.google.com/apppasswords";
+/// Doğrulama kodları genelde bu kadar geçerlidir.
+const CODE_FOR: Duration = Duration::from_secs(600);
 const NOTION_SITE: &str = "https://app.notion.com/developers/connections";
 /// Cevaplanmayan soru şeritte bu kadar kalır, sonra yeniden sorulur.
 const ASK_FOR: Duration = Duration::from_secs(25);
@@ -143,6 +150,8 @@ enum Ask {
     Distracted(usize),
     /// Biten dersin sonucu.
     Marks { id: String, title: String },
+    /// Mailden gelen doğrulama kodu.
+    Code { from: String, code: String },
 }
 
 impl Ask {
@@ -151,6 +160,7 @@ impl Ask {
             Ask::Unknown { name, .. } => format!("{name} {}", lang::t("listende yok, izin verilsin mi?")),
             Ask::Stuck { name, .. } => format!("{name} {}", lang::t("kapanmıyor. Zorla kapatılsın mı?")),
             Ask::Marks { title, .. } => format!("{title} {}", lang::t("bitti. Doğru ve yanlışını yazar mısın?")),
+            Ask::Code { from, code } => format!("{from} {}: {code}", lang::t("kodu")),
             Ask::Distracted(n) if lang::english() => format!("You switched apps {n} times in 5 minutes. Need a break?"),
             Ask::Distracted(n) => format!("5 dakikada {n} kez program değiştirdin, mola mı lazım?"),
         }
@@ -162,6 +172,7 @@ impl Ask {
             Ask::Stuck { .. } => (lang::t("Zorla kapat"), lang::t("Bırak")),
             Ask::Distracted(_) => (lang::t("Mola ver"), lang::t("Devam et")),
             Ask::Marks { .. } => (lang::t("Yaz"), lang::t("Geç")),
+            Ask::Code { .. } => (lang::t("Kopyala"), lang::t("Kapat")),
         }
     }
 }
@@ -281,6 +292,11 @@ struct App {
     notion_shared: Arc<Mutex<notion::Status>>,
     notion_tx: Sender<notion::Cmd>,
     notion_open: bool,
+    mail: mail::Mail,
+    mail_status: mail::Status,
+    mail_news: Arc<Mutex<Vec<mail::News>>>,
+    mail_open: bool,
+    code: Option<(String, Instant)>,
     /// Sonucu yazılan ders: kimliği ve adı.
     marking: Option<(String, String)>,
     form: [String; 4],
@@ -433,6 +449,9 @@ impl App {
             marking: self.marking.as_ref().map(|m| m.1.as_str()),
             notion: &self.notion,
             notion_open: self.notion_open,
+            mail: &self.mail_status,
+            mail_open: self.mail_open,
+            code: self.code.as_ref().filter(|c| c.1.elapsed() < CODE_FOR).map(|c| c.0.as_str()),
             form: &self.form,
             form_at: self.form_at,
             calendar: calendar.as_ref(),
@@ -642,7 +661,7 @@ impl App {
         match self.tab {
             Tab::Search => Some(&mut self.query),
             Tab::Tools if self.typing => Some(&mut self.typed),
-            Tab::Focus if self.typing && self.form_open() => Some(&mut self.form[self.form_at]),
+            Tab::Focus | Tab::Clips if self.typing && self.form_open() => Some(&mut self.form[self.form_at]),
             Tab::Focus if self.typing => Some(&mut self.draft),
             _ => None,
         }
@@ -820,13 +839,18 @@ impl App {
 
     fn close_form(&mut self) {
         self.notion_open = false;
+        self.mail_open = false;
         self.marking = None;
         self.form = Default::default();
         self.form_at = 0;
     }
 
     fn form_open(&self) -> bool {
-        self.marking.is_some() || (self.notion_open && !self.notion.connected)
+        match self.tab {
+            Tab::Focus => self.marking.is_some() || (self.notion_open && !self.notion.connected),
+            Tab::Clips => self.mail_open && self.mail_status.address.is_empty(),
+            _ => false,
+        }
     }
 
     fn open_marks(&mut self, id: String, title: String) {
@@ -868,6 +892,48 @@ impl App {
         self.notion = notion::Status { busy: true, ..Default::default() };
         let _ = self.notion_tx.send(notion::Cmd::Connect { key, link });
         self.redraw();
+    }
+
+    fn connect_mail(&mut self) {
+        let [address, password, ..] = self.form.clone();
+        self.mail_status = mail::Status { busy: true, ..Default::default() };
+        self.mail.send(mail::Cmd::Connect { address, password });
+        self.redraw();
+    }
+
+    fn on_mail(&mut self) {
+        let news = std::mem::take(&mut *self.mail_news.lock().unwrap());
+        for n in news {
+            match n {
+                mail::News::Status(s) => {
+                    if !s.address.is_empty() && self.mail_open && self.mail_status.address.is_empty() {
+                        // Şifre artık kasada, ekrandaki kopyası gitsin.
+                        self.leave_search();
+                        self.form = Default::default();
+                    }
+                    if s == mail::Status::default() {
+                        self.code = None;
+                    }
+                    self.mail_status = s;
+                }
+                mail::News::Code { from, code } => {
+                    self.code = Some((code.clone(), Instant::now()));
+                    // Yenisi eskisini geçersiz kılar.
+                    self.asks.retain(|a| !matches!(a.0, Ask::Code { .. }));
+                    self.asks.insert(0, (Ask::Code { from, code }, None));
+                    self.show_ask();
+                }
+            }
+        }
+        if self.tab == Tab::Clips && self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    fn copy_code(&mut self) {
+        let Some((code, _)) = self.code.clone().filter(|c| c.1.elapsed() < CODE_FOR) else { return };
+        clip::write_secret(self.hwnd, &code);
+        self.tell(lang::t("Kod kopyalandı").into());
     }
 
     /// Bağlı değilse yalnızca elde tutulur, hiçbir yere gitmez.
@@ -963,7 +1029,7 @@ impl App {
             rendering: self.render.job.is_some(),
         };
         if !working {
-            self.asks.retain(|a| matches!(a.0, Ask::Marks { .. }));
+            self.asks.retain(|a| matches!(a.0, Ask::Marks { .. } | Ask::Code { .. }));
         }
         usage::LESSON.store(working, std::sync::atomic::Ordering::Relaxed);
         self.site.publish(self.focus.lesson().map(|(end, task)| (end, self.rules.name.as_str(), task)));
@@ -1039,7 +1105,8 @@ impl App {
                 self.focus.save_session();
             }
             (Ask::Marks { id, title }, true) => return self.open_marks(id, title),
-            (Ask::Stuck { .. } | Ask::Distracted(_) | Ask::Marks { .. }, false) => {}
+            (Ask::Code { .. }, true) => self.copy_code(),
+            (Ask::Stuck { .. } | Ask::Distracted(_) | Ask::Marks { .. } | Ask::Code { .. }, false) => {}
         }
         self.sync_order();
         self.show_ask();
@@ -1155,7 +1222,7 @@ impl App {
     }
 
     fn on_key(&mut self, key: VIRTUAL_KEY) {
-        if self.typing && self.tab == Tab::Focus && self.form_open() {
+        if self.typing && self.form_open() {
             match key {
                 VK_TAB => {
                     let count = if self.marking.is_some() { 4 } else { 2 };
@@ -1163,6 +1230,7 @@ impl App {
                     self.redraw();
                 }
                 VK_RETURN if self.marking.is_some() => self.save_marks(),
+                VK_RETURN if self.mail_open => self.connect_mail(),
                 VK_RETURN => self.connect_notion(),
                 _ => {}
             }
@@ -1752,6 +1820,19 @@ impl App {
                 }
             }
             Action::NotionLeave => drop(self.notion_tx.send(notion::Cmd::Disconnect)),
+            Action::MailPage => {
+                self.leave_search();
+                let open = !self.mail_open;
+                self.close_form();
+                self.mail_open = open;
+            }
+            Action::MailSite => search::open(APP_PASSWORDS),
+            Action::MailConnect => self.connect_mail(),
+            Action::MailLeave => self.mail.send(mail::Cmd::Disconnect),
+            Action::MailCopy => {
+                self.copy_code();
+                return self.go(Mode::Line);
+            }
             Action::IslandPage => {
                 self.leave_search();
                 self.island_open = !self.island_open;
@@ -2248,6 +2329,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_RENDER => with_app(App::on_render),
         WM_FOCUS => with_app(App::on_enforced),
         WM_NOTION => with_app(App::on_notion),
+        WM_MAIL => with_app(App::on_mail),
         WM_SHELF => with_app(App::on_shelf_news),
         WM_CLIPBOARDUPDATE => with_app(App::on_clipboard),
         WM_CLIP => with_app(App::on_arrived),
@@ -2409,6 +2491,13 @@ fn main() -> Result<()> {
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_NOTION, WPARAM(0), LPARAM(0));
         });
 
+        let mail_news = Arc::new(Mutex::new(Vec::new()));
+        let slot = mail_news.clone();
+        let mail = mail::start(move |news| {
+            slot.lock().unwrap().push(news);
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_MAIL, WPARAM(0), LPARAM(0));
+        });
+
         let shelf_news = Arc::new(Mutex::new(Vec::new()));
         let slot = shelf_news.clone();
         let converter = convert::Converter::start(move |status| {
@@ -2527,6 +2616,11 @@ fn main() -> Result<()> {
             notion_shared,
             notion_tx,
             notion_open: false,
+            mail,
+            mail_status: Default::default(),
+            mail_news,
+            mail_open: false,
+            code: None,
             marking: None,
             form: Default::default(),
             form_at: 0,

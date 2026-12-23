@@ -7,6 +7,7 @@
 use crate::lang::english;
 use crate::settings::data_file;
 use crate::site::json;
+use crate::vault;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
@@ -17,9 +18,8 @@ use windows::Foundation::Uri;
 use windows::Storage::Streams::UnicodeEncoding;
 use windows::Web::Http::Filters::HttpBaseProtocolFilter;
 use windows::Web::Http::{HttpClient, HttpMethod, HttpRequestMessage, HttpStringContent};
-use windows::Win32::Security::Credentials::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::{HSTRING, PWSTR};
+use windows::core::HSTRING;
 
 const BASE: &str = "https://api.notion.com/v1/";
 const VERSION: &str = "2025-09-03";
@@ -99,7 +99,7 @@ pub fn start(publish: impl Fn(Status) + Send + 'static) -> Sender<Cmd> {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let mut link = Link::load(BASE, data_file(CONFIG), data_file(SENT));
-        link.key = read_key(CREDENTIAL);
+        link.key = vault::read(CREDENTIAL).filter(|k| is_key(k));
         let mut entries: Vec<Entry> = Vec::new();
         let mut status = link.status();
         publish(status.clone());
@@ -125,13 +125,13 @@ pub fn start(publish: impl Fn(Status) + Send + 'static) -> Sender<Cmd> {
                 Some(Cmd::Connect { key, link: page }) => {
                     publish(Status { busy: true, ..link.status() });
                     fail = link.connect(key.trim(), &page, now()).err();
-                    if fail.is_none() && !write_key(CREDENTIAL, key.trim()) {
+                    if fail.is_none() && !vault::write(CREDENTIAL, key.trim()) {
                         link.key = None;
                         fail = Some(Fail::Refused("Windows".into()));
                     }
                 }
                 Some(Cmd::Disconnect) => {
-                    delete_key(CREDENTIAL);
+                    vault::delete(CREDENTIAL);
                     link.key = None;
                 }
                 Some(Cmd::Sync(new)) => entries = new,
@@ -430,37 +430,6 @@ fn digest(s: &str) -> u64 {
     h.finish()
 }
 
-fn write_key(target: &str, key: &str) -> bool {
-    let mut name: Vec<u16> = target.encode_utf16().chain([0]).collect();
-    let mut blob = key.as_bytes().to_vec();
-    let c = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: PWSTR(name.as_mut_ptr()),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        ..Default::default()
-    };
-    unsafe { CredWriteW(&c, 0).is_ok() }
-}
-
-fn read_key(target: &str) -> Option<String> {
-    unsafe {
-        let mut p = std::ptr::null_mut();
-        CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, None, &mut p).ok()?;
-        let blob = std::slice::from_raw_parts((*p).CredentialBlob, (*p).CredentialBlobSize as usize);
-        let key = String::from_utf8(blob.to_vec()).ok();
-        CredFree(p.cast());
-        key.filter(|k| is_key(k))
-    }
-}
-
-fn delete_key(target: &str) {
-    unsafe {
-        let _ = CredDeleteW(&HSTRING::from(target), CRED_TYPE_GENERIC, None);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,9 +616,9 @@ mod tests {
     #[test]
     fn key_lives_in_windows_credentials() {
         let target = format!("PCBar/test-{}", std::process::id());
-        assert!(write_key(&target, KEY));
-        assert_eq!(read_key(&target).as_deref(), Some(KEY));
-        delete_key(&target);
-        assert_eq!(read_key(&target), None);
+        assert!(vault::write(&target, KEY));
+        assert_eq!(vault::read(&target).as_deref(), Some(KEY));
+        vault::delete(&target);
+        assert_eq!(vault::read(&target), None);
     }
 }
