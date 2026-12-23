@@ -2,9 +2,12 @@
 //! yüklemez, bu boyuttaki bir bar için yeterince hızlıdır.
 
 use crate::blender::Job;
+use crate::capture::{self, Want};
+use crate::clip::{Clip, Data};
 use crate::cover::{self, Cover};
 use crate::lang::{self, english, percent, t};
 use crate::logic::*;
+use crate::plan::{Timer, Todo};
 use crate::search::{Item, Kind, Results};
 use crate::shelf;
 use crate::system::{AppRow, Snapshot, Win};
@@ -63,6 +66,20 @@ pub enum Action {
     Skin(Skin),
     Effect(Effect),
     English(bool),
+    /// Panodan seçilen, önceki pencereye yapışır.
+    ClipPaste(u64),
+    ClipPin(u64),
+    ClipRemove(u64),
+    ClipClear,
+    Capture(Want),
+    PickedColor(usize),
+    /// Dakika.
+    TimerStart(u32),
+    TimerToggle,
+    TimerStop,
+    TodoField,
+    TodoDone(usize),
+    TodoRemove(usize),
     /// Blender takip betiğini kur veya kaldır.
     BlenderTrack,
     Autostart,
@@ -173,6 +190,12 @@ pub struct View<'a> {
     pub shelf: &'a [String],
     pub moving: bool,
     pub drop_over: bool,
+    pub clips: &'a [&'a Clip],
+    pub timer: &'a Timer,
+    pub picked: &'a [[u8; 3]],
+    pub todos: &'a [Todo],
+    pub typed: &'a str,
+    pub typing: bool,
     /// Uygulamalar ve ilk dört masaüstünün kaydırması.
     pub scrolls: [usize; 5],
     pub blender_on: Option<bool>,
@@ -202,6 +225,15 @@ const NEXT: &str = "\u{E893}";
 /// Buzlu zemin için küçültülmüş görüntünün boyutu.
 const FROST: (i32, i32) = (100, 65);
 
+const PASTE: &str = "\u{E77F}";
+const WRENCH: &str = "\u{E90F}";
+const PIN: &str = "\u{E718}";
+const PINNED: &str = "\u{E841}";
+const LINK: &str = "\u{E71B}";
+const LETTERS: &str = "\u{E8D2}";
+const CROP: &str = "\u{E7A8}";
+const DROPPER: &str = "\u{EF3C}";
+const CHECK: &str = "\u{E73E}";
 const HOUSE: &str = "\u{E80F}";
 const LENS: &str = "\u{E721}";
 const CLOCK: &str = "\u{E916}";
@@ -230,6 +262,8 @@ struct Fonts {
     icon: IDWriteTextFormat,
     icon_small: IDWriteTextFormat,
     header: IDWriteTextFormat,
+    huge: IDWriteTextFormat,
+    tiny: IDWriteTextFormat,
     center: IDWriteTextFormat,
     /// Uzun adlar için gittikçe küçülen, satıra bölünen yazılar.
     fit: Vec<IDWriteTextFormat>,
@@ -411,6 +445,8 @@ impl Renderer {
                 self.desktops(v, hits);
             }
             Tab::Search => self.search(v, hits),
+            Tab::Clips => self.clips(v, hits),
+            Tab::Tools => self.tools(v, hits),
             Tab::Usage => self.usage(v, hits),
             Tab::Shelf => self.shelf(v, hits),
             Tab::Look => self.looks(v, hits),
@@ -554,9 +590,10 @@ impl Renderer {
             let _ = self.frosted(b, body, s.r);
         }
         self.fill(body, s.r, color, 1.0);
-        if let (Mode::Line, Some(job)) = (v.mode, v.render) {
-            // Render ilerledikçe çizgi dolar.
-            let w = (body.w * job.done()).max(4.0);
+        // Zamanlayıcı geri sayarken çizgi kısalır, render ilerledikçe dolar.
+        let part = if v.timer.on() { Some(v.timer.share(v.now)) } else { v.render.map(|j| j.done()) };
+        if let (Mode::Line, Some(part)) = (v.mode, part) {
+            let w = (body.w * part).max(4.0);
             self.fill(Rect { w, ..body }, s.r, self.accent(v, 0.55), 1.0);
         }
         if v.mode != Mode::Line {
@@ -680,7 +717,10 @@ impl Renderer {
         }
         let name = Rect::new(left, y + 2.0, x + 364.0 - left, 36.0);
         self.fitted(&heading(t), &self.fonts.fit_strip, name, self.look.get().text, f);
-        if let (None, Some(job)) = (low, v.render) {
+        if low.is_none() && v.timer.on() {
+            let r = Rect::new(x + 356.0, y, 56.0, 40.0);
+            self.text(&v.timer.text(v.now), &self.fonts.small_right, r, self.accent(v, 0.55), f);
+        } else if let (None, Some(job)) = (low, v.render) {
             self.blender_icon(v, x + 366.0, y + 12.0);
             let done = percent((job.done() * 100.0).floor());
             let r = Rect::new(x + 378.0, y, 34.0, 40.0);
@@ -833,8 +873,13 @@ impl Renderer {
 
     /// Liste sığmıyorsa sağında ince bir çubuk nerede olunduğunu gösterir.
     fn scrollbar(&self, len: usize, rows: usize, at: usize, x: f32, y: f32, v: &View) {
+        self.bar(len, rows, at, x, y, ROW_H, v);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bar(&self, len: usize, rows: usize, at: usize, x: f32, y: f32, row: f32, v: &View) {
         let Some((top, size)) = scroll_thumb(len, rows, at) else { return };
-        let track = Rect::new(x, y + 2.0, 3.0, rows as f32 * ROW_H - 4.0);
+        let track = Rect::new(x, y + 2.0, 3.0, rows as f32 * row - 4.0);
         self.fill(track, 1.5, self.look.get().faint, v.fade);
         let thumb = Rect { y: track.y + track.h * top, h: track.h * size, ..track };
         self.fill(thumb, 1.5, self.look.get().muted, v.fade * 0.6);
@@ -960,7 +1005,7 @@ impl Renderer {
             let rail = Rect::new(left + 24.0, y + 12.0, 60.0, 6.0);
             self.fill(rail, 3.0, self.look.get().rail, f);
             self.fill(Rect { w: (rail.w * job.done()).max(6.0), ..rail }, 3.0, self.accent(v, 0.55), f);
-            let text = Rect::new(left + 94.0, y + 3.0, 580.0 - left - 94.0, 24.0);
+            let text = Rect::new(left + 94.0, y + 3.0, 545.0 - left - 94.0, 24.0);
             self.text(&job.text(v.now), &self.fonts.small, text, self.look.get().muted, f);
         }
     }
@@ -972,7 +1017,7 @@ impl Renderer {
 
     /// Sayfa simgeleri, pillerin sağındaki boşlukta.
     fn tabs(&self, v: &View, hits: &mut Vec<Hit>) {
-        const CELL: f32 = 36.0;
+        const CELL: f32 = 31.0;
         let y = v.shape.y + 212.0 + v.rows as f32 * ROW_H;
         let left = 770.0 - CELL * Tab::ALL.len() as f32;
         for (i, tab) in Tab::ALL.into_iter().enumerate() {
@@ -985,6 +1030,8 @@ impl Renderer {
             let glyph = match tab {
                 Tab::Home => HOUSE,
                 Tab::Search => LENS,
+                Tab::Clips => PASTE,
+                Tab::Tools => WRENCH,
                 Tab::Usage => CLOCK,
                 Tab::Shelf => BOX,
                 Tab::Look => PAINT,
@@ -1148,6 +1195,199 @@ impl Renderer {
             let r = Rect::new(lx + lw - 90.0, top + if a.back > 0 { 0.0 } else { 3.0 }, 90.0, 16.0);
             let front = if a.front > 0 { usage::fmt_secs(a.front) } else { "—".into() };
             self.text(&front, &self.fonts.small_right, r, look.text, f);
+        }
+    }
+
+    fn clips(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Pano geçmişi"), &self.fonts.header, Rect::new(x, y, 300.0, 26.0), look.muted, f);
+        if v.clips.is_empty() {
+            let hint = t("Kopyaladıkların burada listelenir. Tıklayınca yapışır.");
+            let mid = v.shape.y + page_height(v.rows) / 2.0;
+            self.text(PASTE, &self.fonts.icon, Rect::new(x, mid - 34.0, w, 30.0), self.accent(v, 0.55), f);
+            self.text(hint, &self.fonts.center, Rect::new(x, mid, w, 24.0), look.muted, f);
+            return;
+        }
+        self.pill(t("Temizle"), Action::ClipClear, false, Rect::new(x + w - 74.0, y, 74.0, 26.0), v, hits);
+        let (top, rows) = (y + 34.0, clip_rows(v.rows));
+        let from = v.scroll.min(last_scroll(v.clips.len(), rows));
+        self.bar(v.clips.len(), rows, from, x + w + 4.0, top, CLIP_H, v);
+        for (i, c) in v.clips.iter().skip(from).take(rows).enumerate() {
+            let row = Rect::new(x, top + i as f32 * CLIP_H, w, CLIP_H - 2.0);
+            let (paste, pin, remove) = (Action::ClipPaste(c.id), Action::ClipPin(c.id), Action::ClipRemove(c.id));
+            let hover = [paste, pin, remove].iter().any(|a| v.hover == Some(*a));
+            if hover {
+                self.fill(row, 8.0, look.faint, f);
+            }
+            let icon = Rect::new(x + 8.0, row.y + 5.0, 20.0, 20.0);
+            let mut label = String::new();
+            match &c.data {
+                Data::Text(s) => {
+                    label = one_line(s);
+                    match text_kind(s) {
+                        TextKind::Color([a, b, c]) => self.fill(icon, 5.0, [a, b, c, 1.0], f),
+                        TextKind::Link => self.text(LINK, &self.fonts.icon, icon, look.muted, f),
+                        TextKind::Plain => self.text(LETTERS, &self.fonts.icon, icon, look.muted, f),
+                    }
+                }
+                Data::Files(files) => {
+                    let first = files.first().map_or("", |p| p.as_str());
+                    self.icon(first, x + 10.0, row.y + 7.0, f);
+                    label += first.rsplit('\\').next().unwrap_or(first);
+                    if files.len() > 1 {
+                        label += &format!("  +{} {}", files.len() - 1, t("dosya"));
+                    }
+                }
+                Data::Image { w, h, thumb, .. } => {
+                    let mut cache = self.icons.borrow_mut();
+                    let b = cache.entry(format!("pano:{}", c.id)).or_insert_with(|| {
+                        self.bitmap(&thumb.pixels, cover::SIDE, cover::SIDE).ok()
+                    });
+                    if let Some(b) = b {
+                        let r = Rect::new(x + 5.0, row.y + 2.0, 26.0, 26.0);
+                        let _ = self.picture(b, cover::SIDE as f32, r, 5.0, f);
+                    }
+                    label += &format!("{w} × {h}");
+                }
+            }
+            self.text(&label, &self.fonts.body, Rect::new(x + 40.0, row.y, w - 170.0, row.h), look.text, f);
+            let age = ago(c.at.elapsed().as_secs());
+            self.text(&age, &self.fonts.small_right, Rect::new(x + w - 120.0, row.y, 52.0, row.h), look.muted, f);
+            hits.push(Hit { area: row, track: row, action: paste });
+            for (n, (glyph, action, show)) in
+                [(if c.pinned { PINNED } else { PIN }, pin, hover || c.pinned), (CROSS, remove, hover)].into_iter().enumerate()
+            {
+                let area = Rect::new(x + w - 60.0 + n as f32 * 28.0, row.y + 2.0, 26.0, 26.0);
+                if show {
+                    let on = v.hover == Some(action) || (n == 0 && c.pinned);
+                    let color = if on { self.accent(v, 0.55) } else { look.muted };
+                    self.text(glyph, &self.fonts.icon_small, area, color, f);
+                }
+                hits.push(Hit { area, track: area, action });
+            }
+        }
+    }
+
+    fn tools(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (y, f) = (v.shape.y + 14.0, v.fade);
+        let look = self.look.get();
+        let tall = page_height(v.rows) - 24.0;
+        for x in [276.0, 506.0] {
+            self.fill(Rect::new(x, y, 1.0, tall), 0.0, look.faint, f);
+        }
+
+        // Zamanlayıcı
+        let (x, w) = (30.0, 230.0);
+        self.text(t("Zamanlayıcı"), &self.fonts.header, Rect::new(x, y, w, 26.0), look.muted, f);
+        let on = v.timer.on();
+        let c = if on { look.text } else { look.rail };
+        let time = if on { v.timer.text(v.now) } else { "0:00".into() };
+        self.text(&time, &self.fonts.huge, Rect::new(x, y + 36.0, w, 56.0), c, f);
+        let rail = Rect::new(x + 10.0, y + 104.0, w - 20.0, 5.0);
+        self.fill(rail, 2.5, look.faint, f);
+        if on {
+            let part = Rect { w: (rail.w * v.timer.share(v.now)).max(5.0), ..rail };
+            self.fill(part, 2.5, self.accent(v, 0.55), f);
+            let label = if v.timer.paused() { t("Devam et") } else { t("Duraklat") };
+            self.pill(label, Action::TimerToggle, false, Rect::new(x + 10.0, y + 126.0, 100.0, 28.0), v, hits);
+            self.pill(t("Sıfırla"), Action::TimerStop, false, Rect::new(x + 120.0, y + 126.0, 100.0, 28.0), v, hits);
+        } else {
+            self.text(t("Süre seç"), &self.fonts.center, Rect::new(x, y + 126.0, w, 28.0), look.muted, f);
+        }
+        for (i, m) in [1u32, 5, 10, 15, 25, 60].into_iter().enumerate() {
+            let r = Rect::new(x + 10.0 + (i % 3) as f32 * 72.0, y + 172.0 + (i / 3) as f32 * 36.0, 66.0, 28.0);
+            let name = if m == 60 { format!("1 {}", t("sa")) } else { format!("{m} {}", t("dk")) };
+            self.pill(&name, Action::TimerStart(m), false, r, v, hits);
+        }
+
+        // Yakala
+        let (x, w) = (292.0, 200.0);
+        self.text(t("Yakala"), &self.fonts.header, Rect::new(x, y, w, 26.0), look.muted, f);
+        for (i, (want, glyph, name, hint)) in [
+            (Want::Area, CROP, t("Alan seç"), t("Görüntü panoya ve rafa gider")),
+            (Want::Text, LETTERS, t("Yazıyı oku"), t("Ekrandaki yazıyı kopyalar")),
+            (Want::Color, DROPPER, t("Renk al"), t("Rengin kodunu kopyalar")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = Rect::new(x, y + 34.0 + i as f32 * 64.0, w, 56.0);
+            let action = Action::Capture(want);
+            self.fill(r, 12.0, if v.hover == Some(action) { look.rail } else { look.faint }, f);
+            self.text(glyph, &self.fonts.icon, Rect::new(r.x + 6.0, r.y, 36.0, r.h), self.accent(v, 0.55), f);
+            self.text(name, &self.fonts.body, Rect::new(r.x + 46.0, r.y + 8.0, w - 52.0, 20.0), look.text, f);
+            self.text(hint, &self.fonts.tiny, Rect::new(r.x + 46.0, r.y + 28.0, w - 50.0, 18.0), look.muted, f);
+            hits.push(Hit { area: r, track: r, action });
+        }
+        for (i, c) in v.picked.iter().take(6).enumerate() {
+            let r = Rect::new(x + i as f32 * 34.0, y + 236.0, 28.0, 28.0);
+            let action = Action::PickedColor(i);
+            self.fill(r, 8.0, [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0], f);
+            self.set(if v.hover == Some(action) { look.text } else { look.rail }, f);
+            unsafe { self.canvas().DrawRoundedRectangle(&rounded(r, 8.0), &self.brush, 1.0, None) };
+            hits.push(Hit { area: r, track: r, action });
+        }
+        let shown = if let Some(Action::PickedColor(i)) = v.hover { i } else { 0 };
+        if let Some(c) = v.picked.get(shown) {
+            let code = capture::color_code(*c);
+            self.text(&code, &self.fonts.small, Rect::new(x, y + 268.0, w, 20.0), look.muted, f);
+        }
+
+        // Yapılacaklar
+        let (x, w) = (522.0, 248.0);
+        self.text(t("Yapılacaklar"), &self.fonts.header, Rect::new(x, y, w, 26.0), look.muted, f);
+        let field = Rect::new(x, y + 32.0, w, 30.0);
+        self.fill(field, 9.0, if v.typing { look.rail } else { look.faint }, f);
+        let inner = Rect::new(x + 10.0, field.y, w - 20.0, 30.0);
+        if v.typed.is_empty() {
+            let hint = t("Yeni ekle, örneğin: Render'a bak 18:00");
+            // İmleç yazının üstüne binmesin.
+            let shift = if v.typing { 5.0 } else { 0.0 };
+            self.text(hint, &self.fonts.tiny, Rect { x: inner.x + shift, ..inner }, look.muted, f);
+        } else {
+            self.text(v.typed, &self.fonts.small, inner, look.text, f);
+        }
+        if v.typing {
+            let end = inner.x + self.width(v.typed, &self.fonts.small).min(inner.w) + 1.0;
+            self.fill(Rect::new(end, field.y + 7.0, 1.5, 16.0), 0.5, self.accent(v, 0.55), f);
+        }
+        hits.push(Hit { area: field, track: field, action: Action::TodoField });
+        let (top, rows) = (y + 68.0, todo_rows(v.rows));
+        let from = v.scroll.min(last_scroll(v.todos.len(), rows));
+        self.bar(v.todos.len(), rows, from, x + w + 4.0, top, TODO_H, v);
+        for (i, item) in v.todos.iter().enumerate().skip(from).take(rows) {
+            let row = Rect::new(x, top + (i - from) as f32 * TODO_H, w, TODO_H - 2.0);
+            let (done, remove) = (Action::TodoDone(i), Action::TodoRemove(i));
+            let hover = v.hover == Some(done) || v.hover == Some(remove);
+            if hover {
+                self.fill(row, 7.0, look.faint, f);
+            }
+            let check = Rect::new(x + 6.0, row.y + 6.0, 14.0, 14.0);
+            if item.done {
+                self.fill(check, 4.0, self.accent(v, 0.55), f);
+                self.text(CHECK, &self.fonts.icon_small, check, look.bg, f);
+            } else {
+                self.set(look.muted, f);
+                unsafe { self.canvas().DrawRoundedRectangle(&rounded(check, 4.0), &self.brush, 1.2, None) };
+            }
+            let clock = item.at.as_ref().map_or("", |a| a.1.as_str());
+            let room = if hover { 26.0 } else { 0.0 } + if clock.is_empty() { 0.0 } else { 40.0 };
+            let name = Rect::new(x + 28.0, row.y, w - 32.0 - room, row.h);
+            self.text(&item.text, &self.fonts.small, name, if item.done { look.muted } else { look.text }, f);
+            if item.done {
+                let line = self.width(&item.text, &self.fonts.small).min(name.w);
+                self.fill(Rect::new(name.x, row.y + row.h / 2.0, line, 1.0), 0.0, look.muted, f);
+            }
+            let right = x + w - 4.0 - if hover { 26.0 } else { 0.0 };
+            self.text(clock, &self.fonts.small_right, Rect::new(right - 40.0, row.y, 40.0, row.h), self.accent(v, 0.55), f);
+            hits.push(Hit { area: row, track: row, action: done });
+            let area = Rect::new(x + w - 26.0, row.y + 2.0, 22.0, 22.0);
+            if hover {
+                let c = if v.hover == Some(remove) { DANGER } else { look.muted };
+                self.text(CROSS, &self.fonts.icon_small, area, c, f);
+            }
+            hits.push(Hit { area, track: area, action: remove });
         }
     }
 
@@ -1635,6 +1875,8 @@ fn fonts(factory: &IDWriteFactory) -> Result<Fonts> {
             icon_small: make(glyphs, normal, 11.0, center)?,
             header: make(ui, semi, 12.0, left)?,
             center: make(ui, normal, 12.0, center)?,
+            huge: make(ui, semi, 38.0, center)?,
+            tiny: make(ui, normal, 11.0, left)?,
             fit: vec![make(ui, semi, 18.0, left)?, wrapped(semi, 15.0)?, wrapped(semi, 12.0)?],
             fit_strip: vec![make(ui, normal, 13.0, left)?, wrapped(normal, 11.0)?, make(ui, normal, 12.0, center)?],
         })
@@ -1743,6 +1985,9 @@ mod tests {
             ("17-render", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("18-serit-render", Mode::Strip, Some(&track), &full, Theme::Orange, loud, None),
             ("19-haber", Mode::Strip, Some(&track), &full, Theme::Green, calm, None),
+            ("22-cizgi-sure", Mode::Line, Some(&track), &full, Theme::Green, calm, None),
+            ("20-pano", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("21-araclar", Mode::Panel, Some(&track), &full, Theme::Green, loud, None),
             ("16-cam", Mode::Panel, Some(&track), &full, Theme::Blue, loud, None),
         ];
         let bat = |name: &str, kind, percent, charging| Battery { name: name.into(), kind, percent, charging };
@@ -1775,6 +2020,17 @@ mod tests {
             started: 1000.0,
         };
         let results = Results { total: 1510, files: Some(2_613_051), millis: 31.0, ready: true, ..Default::default() };
+        let mut history = crate::clip::Clips::default();
+        let px: Vec<u8> = (0..64 * 36).flat_map(|i| [(i % 64) as u8 * 3, 90, (i / 64) as u8 * 6, 255]).collect();
+        history.push(Data::Files(vec![r"C:\\Windows\\notepad.exe".into(), "b".into()]));
+        history.push(crate::clip::from_pixels(&px, 64, 36).unwrap());
+        for s in ["#D85A30", "https://github.com/AceRy07/PCBar", "cargo build --release"] {
+            history.push(Data::Text(s.into()));
+        }
+        history.items[1].pinned = true;
+        let clips = history.shown();
+        let (off, running) = (Timer::default(), Timer::sample(1500.0, 1700.0 + 1093.0));
+        let todos = crate::plan::Todos(Todo::samples(english()));
         let mut log = Log::default();
         for i in 0..7 {
             log.add(155_500 + i, r"C:\Program Files\Blender\blender.exe", 2000 + 1500 * i as u32);
@@ -1810,6 +2066,8 @@ mod tests {
                 tab: match name {
                     "8-ara" => Tab::Search,
                     "9-sure" => Tab::Usage,
+                    "20-pano" => Tab::Clips,
+                    "21-araclar" => Tab::Tools,
                     "10-raf" | "11-raf-bos" => Tab::Shelf,
                     "12-tema" => Tab::Look,
                     _ => Tab::Home,
@@ -1841,6 +2099,12 @@ mod tests {
                 shelf: if name == "10-raf" { &shelf } else { &[] },
                 moving: false,
                 drop_over: false,
+                clips: &clips,
+                timer: if ["21-araclar", "22-cizgi-sure"].contains(&name) { &running } else { &off },
+                picked: &[[216, 90, 48], [122, 90, 220], [40, 170, 140]],
+                todos: &todos.0,
+                typed: "",
+                typing: name == "21-araclar",
                 scrolls: if name == "7-kalabalik" { [0, 0, 5, 0, 0] } else { [0; 5] },
                 blender_on: Some(true),
                 autostart: false,
@@ -1869,6 +2133,8 @@ mod tests {
             assert_eq!(has(song), track.is_some() && mode == Mode::Panel && home, "{name}");
             assert_eq!(has(Action::Tab(Tab::Look)), mode == Mode::Panel, "{name}");
             assert_eq!(has(Action::ResultFolder(1)), name == "8-ara", "{name}");
+            assert_eq!(has(Action::ClipClear), name == "20-pano", "{name}");
+            assert_eq!(has(Action::TimerStop) && has(Action::TodoDone(2)), name == "21-araclar", "{name}");
             assert_eq!(has(Action::ShelfItem(2)), name == "10-raf", "{name}");
             if mode == Mode::Panel && home && !system.apps.is_empty() {
                 assert!(has(Action::OpenApp(key_of("Notepad"))) && has(Action::Desktop(2)));

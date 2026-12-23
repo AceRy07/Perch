@@ -38,7 +38,7 @@ pub fn wallpaper() -> Result<Cover> {
     }
 }
 
-fn square(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -> Result<Cover> {
+pub fn square(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -> Result<Cover> {
     unsafe {
         let frame = decoder.GetFrame(0)?;
         let (mut w, mut h) = (0, 0);

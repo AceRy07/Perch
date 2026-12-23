@@ -346,6 +346,50 @@ pub fn page_height(rows: usize) -> f32 {
 
 pub const RESULT_H: f32 = 28.0;
 
+pub const CLIP_H: f32 = 32.0;
+
+/// Pano sayfasına sığan satır sayısı.
+pub fn clip_rows(rows: usize) -> usize {
+    ((page_height(rows) - 48.0) / CLIP_H) as usize
+}
+
+pub const TODO_H: f32 = 28.0;
+
+pub fn todo_rows(rows: usize) -> usize {
+    ((page_height(rows) - 78.0) / TODO_H) as usize
+}
+
+/// Panodaki metnin türü; simgesini belirler.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TextKind {
+    Plain,
+    Link,
+    Color([f32; 3]),
+}
+
+pub fn text_kind(text: &str) -> TextKind {
+    let t = text.trim();
+    if let Some(h) = t.strip_prefix('#').filter(|h| h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit())) {
+        let c = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0) as f32 / 255.0;
+        return TextKind::Color([c(0), c(2), c(4)]);
+    }
+    let link = (t.starts_with("http://") || t.starts_with("https://")) && !t.contains(char::is_whitespace);
+    if link { TextKind::Link } else { TextKind::Plain }
+}
+
+/// Listede gösterilecek tek satır.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
+}
+
+pub fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => t("şimdi").to_string(),
+        60..3600 => format!("{} {}", secs / 60, t("dk")),
+        _ => format!("{} {}", secs / 3600, t("sa")),
+    }
+}
+
 /// Arama sayfasına sığan sonuç sayısı.
 pub fn result_rows(rows: usize) -> usize {
     ((page_height(rows) - 62.0) / RESULT_H) as usize
@@ -516,13 +560,16 @@ pub fn calm(c: [f32; 3]) -> [f32; 3] {
 pub enum Tab {
     Home,
     Search,
+    Clips,
+    Tools,
     Usage,
     Shelf,
     Look,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Home, Tab::Search, Tab::Usage, Tab::Shelf, Tab::Look];
+    pub const ALL: [Tab; 7] =
+        [Tab::Home, Tab::Search, Tab::Clips, Tab::Tools, Tab::Usage, Tab::Shelf, Tab::Look];
 }
 
 /// Elle seçilen oynatıcı, başka biri yeni çalmaya başlayana kadar gösterilir.
@@ -724,6 +771,16 @@ mod tests {
         assert!((at + size - 1.0).abs() < 1e-6 && (size - 0.5).abs() < 1e-6);
         assert_eq!(scroll_thumb(12, 6, 99), scroll_thumb(12, 6, 6));
         assert_eq!(last_scroll(3, 6), 0);
+    }
+
+    #[test]
+    fn clipboard_text_kinds() {
+        assert_eq!(text_kind(" #FF0000 "), TextKind::Color([1.0, 0.0, 0.0]));
+        assert_eq!(text_kind("#çöğüşı"), TextKind::Plain);
+        assert_eq!(text_kind("https://a.com/b"), TextKind::Link);
+        assert_eq!(text_kind("https://a.com bak"), TextKind::Plain);
+        assert_eq!(one_line("  bir\n\t iki "), "bir iki");
+        assert_eq!((ago(5), ago(130), ago(7300)), ("şimdi".into(), "2 dk".into(), "2 sa".into()));
     }
 
     #[test]

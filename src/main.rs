@@ -4,6 +4,8 @@
 
 mod battery;
 mod blender;
+mod capture;
+mod clip;
 mod cover;
 mod desks;
 mod devices;
@@ -14,6 +16,7 @@ mod keeper;
 mod lang;
 mod logic;
 mod media;
+mod plan;
 mod render;
 mod search;
 mod settings;
@@ -29,6 +32,9 @@ use media::Cmd;
 use render::{Action, Carry, Hit, Renderer, View};
 use search::{Item, Kind, Results};
 use shelf::Shelf;
+use capture::{Got, Want};
+use clip::{Clips, Data, Raw};
+use plan::{Timer, Todos};
 use std::cell::RefCell;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -38,13 +44,13 @@ use volume::{Level, Volume};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_UNICODETEXT, IDropTarget, OleInitialize, RegisterDragDrop, RevokeDragDrop};
+use windows::Win32::System::Ole::{IDropTarget, OleInitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::*;
@@ -63,6 +69,8 @@ const WM_BATTERY: u32 = WM_APP + 4;
 const WM_SEARCH: u32 = WM_APP + 5;
 const WM_DRAGOUT: u32 = WM_APP + 6;
 const WM_RENDER: u32 = WM_APP + 7;
+const WM_CLIP: u32 = WM_APP + 8;
+const WM_CAPTURE: u32 = WM_APP + 9;
 
 const T_DWELL: usize = 1;
 const T_POINTER: usize = 2;
@@ -92,6 +100,15 @@ const LAUNCH_FOR: Duration = Duration::from_secs(40);
 const NOTICE_FOR: Duration = Duration::from_secs(8);
 const MENU_QUIT: usize = 1;
 const MENU_AUTOSTART: usize = 2;
+
+/// Başka iş parçacığında hazırlanıp pencereye gelen sonuç.
+enum Arrived {
+    /// Kullanıcı kopyaladı, geçmişe eklenir.
+    Copied(Data),
+    /// Biz yakaladık: panoya konur, dosyası rafa gider.
+    Captured(Option<(Data, String)>),
+    Text(Option<String>),
+}
 
 struct Anim {
     from: Shape,
@@ -165,6 +182,14 @@ struct App {
     shelf: Shelf,
     moving: bool,
     drop_over: bool,
+    clips: Clips,
+    /// Arka planda hazırlanan görüntüler ve hazır haberler.
+    arrived: Arc<Mutex<Vec<Arrived>>>,
+    timer: Timer,
+    todos: Todos,
+    picked: Vec<[u8; 3]>,
+    typed: String,
+    typing: bool,
     effect: Effect,
     tones: [[f32; 3]; 2],
     tones_to: [[f32; 3]; 2],
@@ -226,6 +251,7 @@ impl App {
         };
         let pos = self.seek_preview.or(self.track.as_ref().map(|t| t.position_at(now()))).unwrap_or(0.0);
         let usage = self.usage.lock().unwrap();
+        let clips = if self.tab == Tab::Clips { self.clips.shown() } else { Vec::new() };
         let view = View {
             shape: self.shape,
             mode: self.mode,
@@ -263,6 +289,12 @@ impl App {
             shelf: &self.shelf.items,
             moving: self.moving,
             drop_over: self.drop_over,
+            clips: &clips,
+            timer: &self.timer,
+            picked: &self.picked,
+            todos: &self.todos.0,
+            typed: &self.typed,
+            typing: self.typing,
             effect: self.effect,
             tones: self.tones,
             levels: &self.levels,
@@ -395,6 +427,7 @@ impl App {
         }
         self.leave_search();
         self.tab = tab;
+        self.scroll = 0;
         self.hover = None;
         match tab {
             Tab::Search => {
@@ -403,12 +436,7 @@ impl App {
                 self.results = Results::default();
                 (self.selected, self.scroll) = (0, 0);
                 let _ = self.search_tx.send(search::Cmd::Open);
-                // Yazabilmek için klavye bara geçer; kapanınca eski pencereye döner.
-                unsafe {
-                    self.back_to = GetForegroundWindow();
-                    let _ = SetForegroundWindow(self.hwnd);
-                    let _ = SetFocus(Some(self.hwnd));
-                }
+                self.take_keyboard();
             }
             Tab::Shelf if self.shelf.forget_missing() => self.shelf.save(),
             Tab::Look => {
@@ -423,17 +451,149 @@ impl App {
         }
     }
 
-    fn leave_search(&mut self) {
-        if self.tab != Tab::Search {
-            return;
+    /// Yazabilmek için klavye bara geçer; iş bitince eski pencereye döner.
+    fn take_keyboard(&mut self) {
+        unsafe {
+            self.back_to = GetForegroundWindow();
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
         }
-        let _ = self.search_tx.send(search::Cmd::Close);
+    }
+
+    fn give_keyboard_back(&mut self) {
         unsafe {
             if GetForegroundWindow() == self.hwnd && !self.back_to.is_invalid() {
                 let _ = SetForegroundWindow(self.back_to);
             }
         }
         self.back_to = HWND::default();
+    }
+
+    fn leave_search(&mut self) {
+        if self.tab == Tab::Search {
+            let _ = self.search_tx.send(search::Cmd::Close);
+            self.give_keyboard_back();
+        } else if std::mem::take(&mut self.typing) {
+            self.give_keyboard_back();
+        }
+    }
+
+    /// Yazılan metin: arama kutusu veya yapılacaklar.
+    fn field(&mut self) -> Option<&mut String> {
+        match self.tab {
+            Tab::Search => Some(&mut self.query),
+            Tab::Tools if self.typing => Some(&mut self.typed),
+            _ => None,
+        }
+    }
+
+    fn on_arrived(&mut self) {
+        let arrived = std::mem::take(&mut *self.arrived.lock().unwrap());
+        for a in arrived {
+            match a {
+                Arrived::Copied(data) => self.clips.push(data),
+                Arrived::Captured(Some((data, path))) => {
+                    clip::write(self.hwnd, &data);
+                    self.clips.push(data);
+                    self.shelf.add(vec![path]);
+                    self.shelf.save();
+                    self.tell(lang::t("Görüntü kopyalandı ve rafa kondu").into());
+                }
+                Arrived::Captured(None) => self.tell(lang::t("Görüntü alınamadı").into()),
+                Arrived::Text(Some(text)) => {
+                    let short = one_line(&text);
+                    self.copy_text(text);
+                    self.tell(format!("{}: {short}", lang::t("Yazı kopyalandı")));
+                }
+                Arrived::Text(None) => self.tell(lang::t("Yazı bulunamadı").into()),
+            }
+        }
+        if self.tab == Tab::Clips && self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    fn copy_text(&mut self, text: String) {
+        let data = Data::Text(text);
+        clip::write(self.hwnd, &data);
+        self.clips.push(data);
+    }
+
+    fn tell(&mut self, text: String) {
+        self.notice = Some((text, None));
+        self.show_notice();
+    }
+
+    fn on_clipboard(&mut self) {
+        match clip::read(self.hwnd) {
+            Some(Raw::Ready(data)) => {
+                self.clips.push(data);
+                if self.tab == Tab::Clips && self.anim.is_none() {
+                    self.redraw();
+                }
+            }
+            Some(Raw::Bitmap(dib)) => self.later(move || clip::from_bitmap(&dib).map(Arrived::Copied)),
+            None => {}
+        }
+    }
+
+    /// İşi ayrı iş parçacığında yapar, sonucu pencereye getirir.
+    fn later(&self, work: impl FnOnce() -> Option<Arrived> + Send + 'static) {
+        let (slot, target) = (self.arrived.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if let Some(a) = work() {
+                slot.lock().unwrap().push(a);
+                let _ = PostMessageW(Some(HWND(target as *mut _)), WM_CLIP, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn on_captured(&mut self, want: Want, got: Option<Got>) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        match got {
+            Some(Got::Color(c)) => {
+                self.picked.retain(|p| *p != c);
+                self.picked.insert(0, c);
+                self.picked.truncate(6);
+                self.copy_text(capture::color_code(c));
+                self.tell(format!("{}: {}", lang::t("Renk kopyalandı"), capture::color_code(c)));
+            }
+            Some(Got::Area(px, w, h)) if want == Want::Text => self.later(move || {
+                let text = capture::read_text(&px, w, h).ok().filter(|t| !t.trim().is_empty());
+                Some(Arrived::Text(text))
+            }),
+            Some(Got::Area(px, w, h)) => self.later(move || Some(Arrived::Captured(save_capture(&px, w, h)))),
+            None => {}
+        }
+    }
+
+    /// Seçileni panoya koyar ve kullanıcının penceresine yapıştırır.
+    fn paste(&mut self, id: u64) {
+        let Some(data) = self.clips.get(id).map(|c| c.data.clone()) else { return };
+        if clip::write(self.hwnd, &data) {
+            self.clips.push(data);
+            self.go(Mode::Line);
+            press_paste();
+        }
+    }
+
+    fn check_plans(&mut self) {
+        let now = blender::now();
+        if let Some(total) = self.timer.finished(now) {
+            unsafe {
+                let _ = MessageBeep(MB_ICONASTERISK);
+            }
+            self.tell(format!("{}: {}", lang::t("Süre doldu"), usage::fmt_secs(total)));
+        }
+        if let Some(text) = self.todos.due(now) {
+            self.tell(format!("{}: {text}", lang::t("Hatırlatma")));
+        }
+        if self.timer.on() && self.mode == Mode::Line && self.anim.is_none() {
+            self.redraw();
+        }
     }
 
     fn on_results(&mut self) {
@@ -451,30 +611,36 @@ impl App {
     }
 
     fn on_char(&mut self, c: u32) {
-        if self.tab != Tab::Search {
-            return;
-        }
         const BACKSPACE: u32 = 8;
         const PASTE: u32 = 22;
         const CTRL_BACKSPACE: u32 = 127;
+        let pasted = if c == PASTE { clip::read_text(self.hwnd) } else { String::new() };
+        let Some(field) = self.field() else { return };
         match c {
-            BACKSPACE => drop(self.query.pop()),
+            BACKSPACE => drop(field.pop()),
             CTRL_BACKSPACE => {
-                let kept = self.query.trim_end().rfind(' ').map_or(0, |i| i + 1);
-                self.query.truncate(kept);
+                let kept = field.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                field.truncate(kept);
             }
-            PASTE => self.query.push_str(clipboard_text(self.hwnd).lines().next().unwrap_or("").trim()),
+            PASTE => field.push_str(pasted.lines().next().unwrap_or("").trim()),
             _ => match char::from_u32(c).filter(|c| !c.is_control()) {
-                Some(c) => self.query.push(c),
+                Some(c) => field.push(c),
                 None => return,
             },
         }
-        self.query = self.query.chars().take(200).collect();
-        let _ = self.search_tx.send(search::Cmd::Query(self.query.clone()));
+        *field = field.chars().take(200).collect();
+        if self.tab == Tab::Search {
+            let _ = self.search_tx.send(search::Cmd::Query(self.query.clone()));
+        }
         self.redraw();
     }
 
     fn on_key(&mut self, key: VIRTUAL_KEY) {
+        if self.typing && key == VK_RETURN {
+            let typed = std::mem::take(&mut self.typed);
+            self.todos.add(&typed, blender::now(), plan::second_of_day());
+            return self.redraw();
+        }
         if self.tab != Tab::Search || self.items.is_empty() {
             return;
         }
@@ -703,7 +869,20 @@ impl App {
             return self.redraw();
         }
         if self.mode == Mode::Panel && self.tab != Tab::Home {
-            return;
+            // Araçlarda sol sütun zamanlayıcıdır: tekerlek dakika ekler, çıkarır.
+            if self.tab == Tab::Tools && at.0 < 276.0 {
+                if self.timer.on() {
+                    self.timer.adjust(steps.signum() as f64 * 60.0, blender::now());
+                }
+                return self.redraw();
+            }
+            let last = match self.tab {
+                Tab::Clips => last_scroll(self.clips.items.len(), clip_rows(self.rows)),
+                Tab::Tools => last_scroll(self.todos.0.len(), todo_rows(self.rows)),
+                _ => return,
+            } as i32;
+            self.scroll = (self.scroll as i32 - steps.signum() as i32 * 2).clamp(0, last) as usize;
+            return self.redraw();
         }
         if self.scroll_list(steps, at) {
             return;
@@ -906,6 +1085,38 @@ impl App {
                 self.shelf.save();
             }
             Action::ShelfMove(moving) => self.moving = moving,
+            Action::ClipPaste(id) => return self.paste(id),
+            Action::ClipPin(id) => self.clips.toggle_pin(id),
+            Action::ClipRemove(id) => self.clips.remove(id),
+            Action::ClipClear => self.clips.clear(),
+            Action::Capture(want) => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CAPTURE, WPARAM(want as usize), LPARAM(0));
+            },
+            Action::PickedColor(i) => {
+                if let Some(c) = self.picked.get(i).copied() {
+                    self.copy_text(capture::color_code(c));
+                }
+            }
+            Action::TimerStart(minutes) => self.timer.start(minutes as f64 * 60.0, blender::now()),
+            Action::TimerToggle => self.timer.toggle(blender::now()),
+            Action::TimerStop => self.timer.stop(),
+            Action::TodoField if !self.typing => {
+                self.typing = true;
+                self.take_keyboard();
+            }
+            Action::TodoField => {}
+            Action::TodoDone(i) => {
+                if let Some(t) = self.todos.0.get_mut(i) {
+                    t.done = !t.done;
+                    self.todos.save();
+                }
+            }
+            Action::TodoRemove(i) => {
+                if i < self.todos.0.len() {
+                    self.todos.0.remove(i);
+                    self.todos.save();
+                }
+            }
             Action::English(on) => {
                 lang::set_english(on);
                 settings::save(self.theme, self.skin, self.effect);
@@ -1104,22 +1315,49 @@ fn point(l: LPARAM) -> (i32, i32) {
     ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32)
 }
 
-fn clipboard_text(hwnd: HWND) -> String {
+/// Ctrl+V; odak kullanıcının penceresinde olduğu için oraya yapışır.
+fn press_paste() {
+    let key = |vk: VIRTUAL_KEY, up: bool| {
+        let flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } } }
+    };
+    let v = VIRTUAL_KEY(b'V' as u16);
+    let keys = [key(VK_LCONTROL, false), key(v, false), key(v, true), key(VK_LCONTROL, true)];
+    unsafe { SendInput(&keys, size_of::<INPUT>() as i32) };
+}
+
+/// PNG olarak uygulamanın klasörüne yazar.
+fn save_capture(px: &[u8], w: u32, h: u32) -> Option<(Data, String)> {
+    let data = clip::from_pixels(px, w, h)?;
+    let Data::Image { png, .. } = &data else { return None };
+    let t = unsafe { GetLocalTime() };
+    let folder = settings::data_file("ekran");
+    std::fs::create_dir_all(&folder).ok()?;
+    let name = format!(
+        "PCBar {}-{:02}-{:02} {:02}.{:02}.{:02}.png",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    );
+    let path = folder.join(name);
+    std::fs::write(&path, png.as_slice()).ok()?;
+    Some((data, path.to_string_lossy().into_owned()))
+}
+
+/// Seçim ekranı uygulama kilitli değilken açılır; bar görüntüye girmez.
+fn start_capture(hwnd: HWND, want: Want) {
+    with_app(|a| {
+        a.go(Mode::Line);
+        a.anim = None;
+        a.shape = Mode::Line.shape(a.rows);
+        a.redraw();
+    });
     unsafe {
-        if OpenClipboard(Some(hwnd)).is_err() {
-            return String::new();
-        }
-        let mut out = String::new();
-        if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
-            let memory = HGLOBAL(h.0);
-            let p = GlobalLock(memory).cast::<u16>();
-            if !p.is_null() {
-                out = windows::core::PCWSTR(p).to_string().unwrap_or_default();
-                let _ = GlobalUnlock(memory);
-            }
-        }
-        let _ = CloseClipboard();
-        out
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    let done = |want, got| {
+        with_app(|a| a.on_captured(want, got));
+    };
+    if capture::start(want, done).is_err() {
+        done(want, None);
     }
 }
 
@@ -1238,10 +1476,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if a.mode == Mode::Panel && a.tab == Tab::Search {
                 a.back_to = HWND::default();
                 a.go(Mode::Line);
+            } else if std::mem::take(&mut a.typing) {
+                a.back_to = HWND::default();
+                a.redraw();
             }
         }),
         WM_SEARCH => with_app(App::on_results),
         WM_RENDER => with_app(App::on_render),
+        WM_CLIPBOARDUPDATE => with_app(App::on_clipboard),
+        WM_CLIP => with_app(App::on_arrived),
+        WM_CAPTURE => {
+            start_capture(hwnd, [Want::Area, Want::Text, Want::Color][wp.0.min(2)]);
+            Some(())
+        }
         WM_DRAGOUT => {
             drag_out(hwnd, wp.0);
             Some(())
@@ -1266,6 +1513,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             T_SECOND => {
                 a.check_fullscreen();
                 a.play_launched();
+                a.check_plans();
                 a.show_notice();
                 if a.mode != Mode::Line && a.anim.is_none() {
                     a.read_volume();
@@ -1449,6 +1697,13 @@ fn main() -> Result<()> {
             shelf: Shelf::load(),
             moving: false,
             drop_over: false,
+            clips: Clips::load(),
+            arrived: Arc::default(),
+            timer: Timer::load(),
+            todos: Todos::load(),
+            picked: Vec::new(),
+            typed: String::new(),
+            typing: false,
             effect,
             tones: [[0.2; 3]; 2],
             tones_to: [[0.2; 3]; 2],
@@ -1465,6 +1720,7 @@ fn main() -> Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let target: IDropTarget = shelf::Target { on: |e| { with_app(|a| a.on_drop(e)); } }.into();
         RegisterDragDrop(hwnd, &target)?;
+        let _ = AddClipboardFormatListener(hwnd);
         SetTimer(Some(hwnd), T_SECOND, 1000, None);
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,

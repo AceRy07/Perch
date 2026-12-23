@@ -16,6 +16,9 @@ default-features = false
 features = [
     "std",
     "Foundation",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Security_Cryptography",
     "Storage_Streams",
     "Media_Control",
     "Win32_Devices_Bluetooth",

@@ -107,12 +107,7 @@ fn files(data: &IDataObject) -> Vec<String> {
     let mut out = Vec::new();
     unsafe {
         let Ok(mut medium) = data.GetData(&format()) else { return out };
-        let drop = HDROP(medium.u.hGlobal.0);
-        for i in 0..DragQueryFileW(drop, u32::MAX, None) {
-            let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
-            let n = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
-            out.push(String::from_utf16_lossy(&buf[..n]));
-        }
+        out = crate::clip::dropped(HDROP(medium.u.hGlobal.0));
         ReleaseStgMedium(&mut medium);
     }
     out
