@@ -7,6 +7,7 @@ mod battery;
 mod blender;
 mod capture;
 mod clip;
+mod convert;
 mod cover;
 mod desks;
 mod devices;
@@ -21,6 +22,7 @@ mod lang;
 mod logic;
 mod media;
 mod notion;
+mod phone;
 mod plan;
 mod quiet;
 mod render;
@@ -39,7 +41,7 @@ mod volume;
 
 use logic::*;
 use media::Cmd;
-use render::{Action, Carry, Hit, Renderer, View};
+use render::{Action, Carry, Hit, Renderer, ShelfPage, View};
 use search::{Item, Kind, Results};
 use shelf::Shelf;
 use capture::{Got, Want};
@@ -91,6 +93,7 @@ const QUIT_FOR: u64 = 300;
 const WM_FOCUS: u32 = WM_APP + 10;
 const WM_NOTION: u32 = WM_APP + 11;
 const WM_SOUND_FILE: u32 = WM_APP + 12;
+const WM_SHELF: u32 = WM_APP + 13;
 const NOTION_SITE: &str = "https://app.notion.com/developers/connections";
 /// Cevaplanmayan soru şeritte bu kadar kalır, sonra yeniden sorulur.
 const ASK_FOR: Duration = Duration::from_secs(25);
@@ -125,6 +128,12 @@ const NOTICE_FOR: Duration = Duration::from_secs(8);
 const QUIET_FILE: &str = "odak-sessiz.txt";
 const MENU_QUIT: usize = 1;
 const MENU_AUTOSTART: usize = 2;
+
+/// Raf sayfalarının arka plan işlerinden gelen haber.
+enum ShelfNews {
+    Phone(phone::Event),
+    Convert(convert::Status),
+}
 
 /// Odak sırasında kullanıcıya sorulan şey.
 enum Ask {
@@ -238,6 +247,14 @@ struct App {
     week: bool,
     shelf: Shelf,
     moving: bool,
+    shelf_page: ShelfPage,
+    shelf_news: Arc<Mutex<Vec<ShelfNews>>>,
+    server: Option<phone::Server>,
+    phone: phone::Status,
+    phone_skip: Vec<String>,
+    converter: convert::Converter,
+    convert_pick: String,
+    convert: Option<convert::Status>,
     drop_over: bool,
     clips: Clips,
     /// Arka planda hazırlanan görüntüler ve hazır haberler.
@@ -390,6 +407,12 @@ impl App {
             week: self.week,
             shelf: &self.shelf.items,
             moving: self.moving,
+            shelf_page: self.shelf_page,
+            phone_url: self.server.as_ref().map_or("", |s| s.url.as_str()),
+            phone: &self.phone,
+            phone_skip: &self.phone_skip,
+            convert_pick: &self.convert_pick,
+            convert: self.convert.as_ref(),
             drop_over: self.drop_over,
             clips: &clips,
             timer: &self.timer,
@@ -722,6 +745,67 @@ impl App {
         Report::new(&self.focus.history, &self.focus.marks, self.usage.lock().unwrap().sites(day), day)
     }
 
+    /// Telefona açık olan dosyalar.
+    fn phone_files(&self) -> Vec<String> {
+        let sent = |p: &&String| !self.phone_skip.contains(p) && std::path::Path::new(p).is_file();
+        self.shelf.items.iter().filter(sent).cloned().collect()
+    }
+
+    fn open_phone(&mut self) {
+        let (slot, target) = (self.shelf_news.clone(), self.hwnd.0 as isize);
+        self.phone = Default::default();
+        self.server = phone::Server::start(self.phone_files(), move |event| {
+            slot.lock().unwrap().push(ShelfNews::Phone(event));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(target as *mut _)), WM_SHELF, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn on_shelf_news(&mut self) {
+        let news = std::mem::take(&mut *self.shelf_news.lock().unwrap());
+        for n in news {
+            match n {
+                // Kapatılan sunucunun son haberi yenisini etkilemesin.
+                ShelfNews::Phone(phone::Event::Status(s)) if self.server.is_some() => {
+                    if s.over {
+                        self.server = None;
+                    }
+                    self.phone = s;
+                }
+                ShelfNews::Phone(phone::Event::Status(_)) => {}
+                ShelfNews::Phone(phone::Event::Got(path)) => {
+                    self.tell(format!("{}: {}", lang::t("Telefondan geldi"), phone::file_name(&path)));
+                    // Az önce telefondan gelen geri gönderilenlere girmesin.
+                    self.phone_skip.push(path.clone());
+                    self.keep_on_shelf(path);
+                }
+                ShelfNews::Convert(s) => {
+                    if let convert::State::Done(path) = &s.state {
+                        self.tell(format!("{}: {}", lang::t("Hazır"), phone::file_name(path)));
+                        self.keep_on_shelf(path.clone());
+                    }
+                    self.convert = Some(s);
+                }
+            }
+        }
+        if self.tab == Tab::Shelf && self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    fn keep_on_shelf(&mut self, path: String) {
+        self.shelf.add(vec![path]);
+        self.shelf.save();
+        self.share_shelf();
+    }
+
+    fn share_shelf(&self) {
+        if let Some(s) = &self.server {
+            s.set_files(self.phone_files());
+        }
+    }
+
     /// Odak sekmesinin alt sayfaları. Yazılanlar, anahtar dahil, silinir.
     fn close_pages(&mut self) {
         self.skipping = false;
@@ -729,6 +813,8 @@ impl App {
         self.report_day = None;
         self.calendar_open = false;
         self.island_open = false;
+        // Telefon aktarımı panel kapansa da sürer, yalnızca sayfadan çıkılır.
+        self.shelf_page = ShelfPage::Files;
         self.close_form();
     }
 
@@ -1246,6 +1332,7 @@ impl App {
                 self.drop_over = false;
                 self.shelf.add(paths);
                 self.shelf.save();
+                self.share_shelf();
             }
         }
         if self.anim.is_none() {
@@ -1334,6 +1421,7 @@ impl App {
             let last = match self.tab {
                 Tab::Clips => last_scroll(self.clips.items.len(), clip_rows(self.rows)),
                 Tab::Tools => last_scroll(self.todos.0.len(), todo_rows(self.rows)),
+                Tab::Shelf if self.shelf_page != ShelfPage::Files => self.shelf.items.len().saturating_sub(5),
                 Tab::Focus if self.rules_open => {
                     let most = |v| self.rules.with(v).len();
                     last_scroll(most(Verdict::Allow).max(most(Verdict::Block)), task_rows(self.rows))
@@ -1548,6 +1636,48 @@ impl App {
                 self.shelf.save();
             }
             Action::ShelfMove(moving) => self.moving = moving,
+            Action::PhonePage if self.shelf_page == ShelfPage::Phone => {
+                self.server = None;
+                self.shelf_page = ShelfPage::Files;
+            }
+            Action::PhonePage => {
+                self.shelf_page = ShelfPage::Phone;
+                self.scroll = 0;
+                if self.server.is_none() {
+                    self.phone_skip.clear();
+                    self.open_phone();
+                }
+            }
+            Action::PhoneOpen => self.open_phone(),
+            Action::PhoneToggle(i) => {
+                if let Some(path) = self.shelf.items.get(i).cloned() {
+                    match self.phone_skip.iter().position(|p| *p == path) {
+                        Some(n) => drop(self.phone_skip.remove(n)),
+                        None => self.phone_skip.push(path),
+                    }
+                    self.share_shelf();
+                }
+            }
+            Action::ConvertPage => {
+                let open = self.shelf_page != ShelfPage::Convert;
+                self.shelf_page = if open { ShelfPage::Convert } else { ShelfPage::Files };
+                self.scroll = 0;
+                let first = self.shelf.items.iter().find(|p| convert::Kind::of(p).is_some());
+                if open && !self.shelf.items.contains(&self.convert_pick) {
+                    self.convert_pick = first.cloned().unwrap_or_default();
+                }
+            }
+            Action::ConvertPick(i) => self.convert_pick = self.shelf.items.get(i).cloned().unwrap_or_default(),
+            Action::Convert(recipe) => self.converter.convert(self.convert_pick.clone(), recipe),
+            Action::ConvertStop => self.converter.cancel(),
+            Action::ConvertShow => {
+                if let Some(convert::Status { state: convert::State::Done(path), .. }) = &self.convert {
+                    let item = Item { kind: Kind::File, name: phone::file_name(path), target: path.clone() };
+                    let _ = self.search_tx.send(search::Cmd::Launch { item, folder: true });
+                    return self.go(Mode::Line);
+                }
+            }
+            Action::FfmpegInstall => convert::install_ffmpeg(),
             Action::ClipPaste(id) => return self.paste(id),
             Action::ClipPin(id) => self.clips.toggle_pin(id),
             Action::ClipRemove(id) => self.clips.remove(id),
@@ -2008,6 +2138,7 @@ fn quit(hwnd: HWND, restore: bool) -> ! {
         let _ = usage::save(&a.usage.lock().unwrap());
         a.focus.save_session();
         a.site.publish(None);
+        a.converter.cancel();
     });
     // Bar yokken bildirimler susturulmuş kalmasın. Bilgisayar kapanırken bu iş
     // bir sonraki açılışa kalır.
@@ -2117,6 +2248,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_RENDER => with_app(App::on_render),
         WM_FOCUS => with_app(App::on_enforced),
         WM_NOTION => with_app(App::on_notion),
+        WM_SHELF => with_app(App::on_shelf_news),
         WM_CLIPBOARDUPDATE => with_app(App::on_clipboard),
         WM_CLIP => with_app(App::on_arrived),
         WM_SOUND_FILE => {
@@ -2277,6 +2409,13 @@ fn main() -> Result<()> {
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_NOTION, WPARAM(0), LPARAM(0));
         });
 
+        let shelf_news = Arc::new(Mutex::new(Vec::new()));
+        let slot = shelf_news.clone();
+        let converter = convert::Converter::start(move |status| {
+            slot.lock().unwrap().push(ShelfNews::Convert(status));
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_SHELF, WPARAM(0), LPARAM(0));
+        });
+
         let enforced = Arc::new(Mutex::new(Vec::new()));
         let slot = enforced.clone();
         let order_tx = enforce::start(move |event| {
@@ -2357,6 +2496,14 @@ fn main() -> Result<()> {
             week: false,
             shelf: Shelf::load(),
             moving: false,
+            shelf_page: ShelfPage::Files,
+            shelf_news,
+            server: None,
+            phone: Default::default(),
+            phone_skip: Vec::new(),
+            converter,
+            convert_pick: String::new(),
+            convert: None,
             drop_over: false,
             clips: Clips::load(),
             arrived: Arc::default(),

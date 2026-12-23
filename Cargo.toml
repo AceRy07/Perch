@@ -7,6 +7,7 @@ license = "MIT"
 repository = "https://github.com/AceRy07/PCBar"
 
 [dependencies]
+qrcodegen = "1.8.0"
 windows-core = "0.101.0"
 windows-numerics = "0.101.0"
 
@@ -38,6 +39,10 @@ features = [
     "Win32_UI_Controls_Dialogs",
     "Web_Http_Filters",
     "Web_Http_Headers",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
@@ -55,6 +60,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
+    "Win32_System_JobObjects",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_System_Variant",

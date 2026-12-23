@@ -25,6 +25,8 @@ halindeyken ölçülebilir bir işlemci yükü yok.
 | **Piller** | Kablosuz mouse, kulaklık, kumanda ve dizüstü. Biri azalınca çizgi turuncu olur. |
 | **Ekran süresi** | Bugün ve son 7 gün, önde ve arkada. |
 | **Dosya rafı** | Dosyayı çizgiye bırak, başka yerde geri al. |
+| **Telefona gönder** | QR kodu okut, raftaki dosyaları kendi Wi-Fi ağından indir ya da geri dosya yolla. Dosyalar ağından dışarı çıkmaz. |
+| **Dönüştür** | Video, ses, resim ve GIF; bilgisayarındaki [FFmpeg](https://ffmpeg.org) ile. |
 | **Blender** | Render sürerken çizgi dolar, bitince haber verir. |
 | **Odak** | Sayaçlı ders planı, günlük rapor ve çalıştıkça büyüyen bir ada. Yasakladığın programları kapatır, bildirimleri susturur; `eklenti` klasöründeki küçük tarayıcı eklentisiyle Instagram ve YouTube Shorts da kapanır. |
 | **Görünüm** | Dört tema, altı renk ve sesle oynayan arka planlar. |

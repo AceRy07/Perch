@@ -4,12 +4,14 @@
 use crate::blender::Job;
 use crate::capture::{self, Want};
 use crate::clip::{Clip, Data};
+use crate::convert::{self, Recipe};
 use crate::cover::{self, Cover};
 use crate::focus::Focus;
 use crate::island::Island;
 use crate::lang::{self, english, percent, t};
 use crate::logic::*;
 use crate::notion::{Fail, Status};
+use crate::phone;
 use crate::plan::{Timer, Todo};
 use crate::report::{Calendar, Race, Report, WEEKS, month_name};
 use crate::rules::{Rules, Verdict, exe_of};
@@ -71,6 +73,16 @@ pub enum Action {
     ShelfAll,
     ShelfClear,
     ShelfMove(bool),
+    PhonePage,
+    PhoneOpen,
+    /// Dosyayı gönderilenlere ekle veya çıkar.
+    PhoneToggle(usize),
+    ConvertPage,
+    ConvertPick(usize),
+    Convert(Recipe),
+    ConvertStop,
+    ConvertShow,
+    FfmpegInstall,
     Skin(Skin),
     Sound(Choice),
     /// Seçilen ses Windows bildirimlerinde de çalsın.
@@ -142,6 +154,15 @@ pub enum Action {
     /// Blender takip betiğini kur veya kaldır.
     BlenderTrack,
     Autostart,
+}
+
+/// Raf sekmesinin sayfaları.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ShelfPage {
+    #[default]
+    Files,
+    Phone,
+    Convert,
 }
 
 /// Başka masaüstüne taşınmak için tutulan pencere.
@@ -247,6 +268,14 @@ pub struct View<'a> {
     pub today: i64,
     pub week: bool,
     pub shelf: &'a [String],
+    pub shelf_page: ShelfPage,
+    /// Telefon sayfasının adresi; ağ yoksa boş.
+    pub phone_url: &'a str,
+    pub phone: &'a phone::Status,
+    /// Gönderilmeyecek dosyalar.
+    pub phone_skip: &'a [String],
+    pub convert_pick: &'a str,
+    pub convert: Option<&'a convert::Status>,
     pub moving: bool,
     pub drop_over: bool,
     pub clips: &'a [&'a Clip],
@@ -2097,6 +2126,11 @@ impl Renderer {
     fn shelf(&self, v: &View, hits: &mut Vec<Hit>) {
         let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
         let look = self.look.get();
+        match v.shelf_page {
+            ShelfPage::Files => {}
+            ShelfPage::Phone => return self.phone(v, hits),
+            ShelfPage::Convert => return self.converter(v, hits),
+        }
         let page = Rect::new(x, y + 36.0, w, page_height(v.rows) - 56.0);
         if v.drop_over {
             self.fill(page, 12.0, look.rail, f);
@@ -2108,6 +2142,8 @@ impl Renderer {
             self.text(BOX, &self.fonts.icon, Rect::new(x, mid - 34.0, w, 30.0), self.accent(v, 0.55), f);
             let hint = t("Dosyaları ekranın üstündeki çizgiye sürükle, burada bekler.");
             self.text(hint, &self.fonts.center, Rect::new(x, mid, w, 24.0), look.muted, f);
+            let r = Rect::new(x + w / 2.0 - 70.0, mid + 36.0, 140.0, 28.0);
+            self.pill(t("Telefondan al"), Action::PhonePage, false, r, v, hits);
             return;
         }
         let title = format!("{} {}", v.shelf.len(), t("dosya rafta"));
@@ -2118,6 +2154,8 @@ impl Renderer {
             (t("Hepsini sürükle"), Action::ShelfAll, false, 118.0),
             (t("Taşı"), Action::ShelfMove(true), v.moving, 58.0),
             (t("Kopyala"), Action::ShelfMove(false), !v.moving, 74.0),
+            (t("Dönüştür"), Action::ConvertPage, false, 84.0),
+            (t("Telefona gönder"), Action::PhonePage, false, 122.0),
         ] {
             at -= pw;
             self.pill(label, action, on, Rect::new(at, y, pw, 26.0), v, hits);
@@ -2140,6 +2178,182 @@ impl Renderer {
                 let c = if v.hover == Some(remove) { DANGER } else { look.muted };
                 self.text(CROSS, &self.fonts.icon_small, area, c, f);
                 hits.push(Hit { area, track: area, action: remove });
+            }
+        }
+    }
+
+    /// QR kodu; kareler tam piksele oturur ki kamera net görsün.
+    fn qr(&self, text: &str, r: Rect, f: f32) {
+        let Ok(code) = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) else { return };
+        let n = code.size();
+        let cell = (r.w / (n + 8) as f32).floor();
+        let edge = ((r.w - cell * n as f32) / 2.0).floor();
+        self.fill(r, 14.0, [1.0; 4], f);
+        self.set([0.0, 0.0, 0.0, 1.0], f);
+        for y in 0..n {
+            for x in (0..n).filter(|x| code.get_module(*x, y)) {
+                let at = Rect::new(r.x + edge + x as f32 * cell, r.y + edge + y as f32 * cell, cell, cell);
+                unsafe { self.canvas().FillRectangle(&d2d(at), &self.brush) };
+            }
+        }
+    }
+
+    fn phone(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Telefona gönder"), &self.fonts.header, Rect::new(x, y, 300.0, 26.0), look.muted, f);
+        self.pill(t("Geri"), Action::PhonePage, false, Rect::new(x + w - 70.0, y, 70.0, 26.0), v, hits);
+        let code = Rect::new(x, y + 40.0, 240.0, 240.0);
+        let off = v.phone.over || v.phone_url.is_empty();
+        if off {
+            self.fill(code, 14.0, look.faint, f);
+            let r = Rect::new(code.x + 60.0, code.y + 104.0, 120.0, 32.0);
+            self.pill(t("Yeniden aç"), Action::PhoneOpen, true, r, v, hits);
+        } else {
+            self.qr(v.phone_url, code, f);
+            let r = Rect::new(x, y + 286.0, 240.0, 18.0);
+            self.text(v.phone_url.trim_start_matches("http://"), &self.fonts.tiny, r, look.muted, f);
+        }
+        let (x, w) = (298.0, 472.0);
+        for (i, line) in [
+            t("1. Telefonunun kamerasını QR koda tut, çıkan linke dokun."),
+            t("2. Açılan sayfada İndir'e bas. Oradan bilgisayara dosya da yollayabilirsin."),
+            t("Telefon ve bilgisayar aynı Wi-Fi'da olmalı. Windows sorarsa izin ver."),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let c = if i < 2 { look.text } else { look.muted };
+            self.text(line, &self.fonts.small, Rect::new(x, y + 38.0 + i as f32 * 22.0, w, 20.0), c, f);
+        }
+        let s = v.phone;
+        let mut state = if v.phone_url.is_empty() {
+            t("Ağ bağlantısı bulunamadı.").to_string()
+        } else if s.over {
+            t("10 dakika kullanılmadığı için kapandı.").to_string()
+        } else if let Some((name, p)) = &s.now {
+            format!("{}  {name}", percent(*p as f32))
+        } else if s.met {
+            t("Telefon bağlandı").to_string()
+        } else {
+            t("Telefon bekleniyor…").to_string()
+        };
+        for (n, word) in [(s.sent, t("gönderildi")), (s.got, t("geldi"))] {
+            if n > 0 {
+                state += &format!("  ·  {n} {word}");
+            }
+        }
+        self.text(&state, &self.fonts.header, Rect::new(x, y + 112.0, w, 22.0), self.accent(v, 0.55), f);
+        const ROWS: usize = 5;
+        let from = v.scroll.min(last_scroll(v.shelf.len(), ROWS));
+        self.bar(v.shelf.len(), ROWS, from, x + w + 4.0, y + 142.0, TASK_H, v);
+        for (i, path) in v.shelf.iter().enumerate().skip(from).take(ROWS) {
+            let row = Rect::new(x, y + 142.0 + (i - from) as f32 * TASK_H, w, TASK_H - 2.0);
+            let action = Action::PhoneToggle(i);
+            // Klasör gönderilemez.
+            let on = !v.phone_skip.contains(path) && !std::path::Path::new(path).is_dir();
+            self.fill(row, 8.0, if v.hover == Some(action) { look.rail } else { look.faint }, f);
+            let check = Rect::new(x + 9.0, row.y + 7.0, 14.0, 14.0);
+            if on {
+                self.fill(check, 4.0, self.accent(v, 0.55), f);
+                self.text(CHECK, &self.fonts.icon_small, check, look.bg, f);
+            } else {
+                self.set(look.muted, f);
+                unsafe { self.canvas().DrawRoundedRectangle(&rounded(check, 4.0), &self.brush, 1.2, None) };
+            }
+            self.icon(path, x + 32.0, row.y + 6.0, f);
+            let c = if on { look.text } else { look.muted };
+            let name = phone::file_name(path);
+            self.text(&name, &self.fonts.small, Rect::new(x + 56.0, row.y, w - 66.0, row.h), c, f);
+            hits.push(Hit { area: row, track: row, action });
+        }
+        let note = t("Telefondan gelenler İndirilenler içindeki PCBar klasörüne kaydedilir.");
+        self.text(note, &self.fonts.small, Rect::new(x, y + 304.0, w, 20.0), look.muted, f);
+    }
+
+    fn converter(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Dönüştür"), &self.fonts.header, Rect::new(x, y, 120.0, 26.0), look.muted, f);
+        self.pill(t("Geri"), Action::ConvertPage, false, Rect::new(x + w - 70.0, y, 70.0, 26.0), v, hits);
+        let files: Vec<(usize, &String)> =
+            v.shelf.iter().enumerate().filter(|p| convert::Kind::of(p.1).is_some()).collect();
+        let note = Rect::new(x, y + 304.0, w, 20.0);
+        self.text(
+            t("Asıl dosyana dokunulmaz, yenisi yanına yazılır ve rafa eklenir."),
+            &self.fonts.center,
+            note,
+            look.muted,
+            f,
+        );
+        if files.is_empty() {
+            let hint = t("Rafta dönüştürülebilir dosya yok. Video, ses, resim veya GIF bırak.");
+            self.text(hint, &self.fonts.center, Rect::new(x, y + 140.0, w, 24.0), look.muted, f);
+            return;
+        }
+        const ROWS: usize = 8;
+        let from = v.scroll.min(last_scroll(files.len(), ROWS));
+        self.bar(files.len(), ROWS, from, x + 334.0, y + 38.0, TASK_H, v);
+        for (n, (i, path)) in files.iter().skip(from).take(ROWS).enumerate() {
+            let row = Rect::new(x, y + 38.0 + n as f32 * TASK_H, 330.0, TASK_H - 2.0);
+            let action = Action::ConvertPick(*i);
+            let picked = *path == v.convert_pick;
+            self.fill(row, 8.0, if picked || v.hover == Some(action) { look.rail } else { look.faint }, f);
+            self.icon(path, x + 8.0, row.y + 6.0, f);
+            let c = if picked { self.accent(v, 0.55) } else { look.text };
+            let name = phone::file_name(path);
+            self.text(&name, &self.fonts.small, Rect::new(x + 32.0, row.y, 290.0, row.h), c, f);
+            hits.push(Hit { area: row, track: row, action });
+        }
+
+        let (x, w) = (384.0, 386.0);
+        self.text(t("Neye dönüşsün?"), &self.fonts.header, Rect::new(x, y + 34.0, w, 24.0), look.muted, f);
+        match convert::Kind::of(v.convert_pick) {
+            Some(kind) => {
+                for (i, recipe) in kind.recipes().iter().enumerate() {
+                    let at = ((i % 3) as f32, (i / 3) as f32);
+                    let r = Rect::new(x + at.0 * 131.0, y + 64.0 + at.1 * 40.0, 124.0, 32.0);
+                    self.pill(recipe.title(), Action::Convert(*recipe), false, r, v, hits);
+                }
+            }
+            None => {
+                let hint = t("Dosya seç, sonra neye dönüşeceğine tıkla.");
+                self.text(hint, &self.fonts.small, Rect::new(x, y + 64.0, w, 24.0), look.muted, f);
+            }
+        }
+        let Some(s) = v.convert else { return };
+        let card = Rect::new(x, y + 194.0, w, 86.0);
+        self.fill(card, 12.0, look.faint, f);
+        let line = Rect::new(x + 14.0, card.y + 8.0, w - 28.0, 22.0);
+        let low = Rect::new(x + 14.0, card.y + 46.0, 150.0, 28.0);
+        let what = format!("{} → {}", phone::file_name(&s.file), s.recipe.title());
+        use convert::State;
+        match &s.state {
+            State::Running(p) => {
+                self.text(&format!("{}: {what}", t("Dönüştürülüyor")), &self.fonts.small, line, look.text, f);
+                let rail = Rect::new(line.x, card.y + 36.0, line.w, 5.0);
+                self.fill(rail, 2.5, look.rail, f);
+                self.fill(Rect { w: (rail.w * *p as f32 / 100.0).max(6.0), ..rail }, 2.5, self.accent(v, 0.55), f);
+                self.text(&percent(*p as f32), &self.fonts.small, Rect { y: low.y + 2.0, ..low }, look.muted, f);
+                let r = Rect { x: line.x + line.w - 90.0, w: 90.0, ..low };
+                self.pill(t("Durdur"), Action::ConvertStop, false, r, v, hits);
+            }
+            State::Done(path) => {
+                let size = std::fs::metadata(path).map_or(0, |m| m.len());
+                let text = format!("{}: {} ({})", t("Hazır"), phone::file_name(path), phone::size_text(size));
+                self.text(&text, &self.fonts.small, line, self.accent(v, 0.55), f);
+                self.pill(t("Klasörde göster"), Action::ConvertShow, false, low, v, hits);
+            }
+            State::Missing => {
+                let text = t("Bunun için ücretsiz FFmpeg programı gerekiyor.");
+                self.text(text, &self.fonts.small, line, look.text, f);
+                self.pill(t("FFmpeg'i kur"), Action::FfmpegInstall, true, low, v, hits);
+            }
+            State::Failed | State::Cancelled => {
+                let bad = s.state == State::Failed;
+                let text = if bad { t("Bu dosya dönüştürülemedi.") } else { t("Durduruldu.") };
+                self.text(text, &self.fonts.small, line, if bad { DANGER } else { look.muted }, f);
+                self.text(&what, &self.fonts.small, Rect { y: line.y + 24.0, ..line }, look.muted, f);
             }
         }
     }
@@ -2710,6 +2924,8 @@ mod tests {
             ("37-ada-gece", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("38-ada-firtina", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("39-ada-ilk", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("40-telefon", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("41-donustur", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("35-atla", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("30-birakma", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("27-kurallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
@@ -2811,6 +3027,12 @@ mod tests {
             Island::new(&studied(&mixed(2), Outcome::Quit), None),
             Island::new(&studied(&[("Matematik", 8)], Outcome::Done), None),
         ];
+        let on_phone = phone::Status { met: true, sent: 1, now: Some(("tatil videosu.mp4".into(), 42)), ..Default::default() };
+        let converting = convert::Status {
+            file: r"D:\Videolar\tatil videosu.mp4".into(),
+            recipe: Recipe::Shorts,
+            state: convert::State::Running(64),
+        };
         let mut calendar = Calendar { today: 155_506, ..Default::default() };
         for i in 0..150i64 {
             let n = (i * i * 7 + i * 13) % 11;
@@ -2837,7 +3059,7 @@ mod tests {
             log.add(155_500 + i, r"arka:C:\Windows\explorer.exe", 14_000);
             log.add(155_500 + i, r"arka:C:\Windows\notepad.exe", 5000);
         }
-        let shelf: Vec<String> = [r"C:\Windows\notepad.exe", r"C:\Windows\win.ini", r"C:\Windows\Web"].map(Into::into).to_vec();
+        let shelf: Vec<String> = [r"C:\Windows\notepad.exe", r"C:\Windows\win.ini", r"C:\Windows\Web", r"D:\Videolar\tatil videosu.mp4", r"D:\Ses\kayıt.wav"].map(Into::into).to_vec();
         for (name, mode, track, system, theme, energy, confirm) in cases {
             let rows = ROWS;
             let r = Renderer::new(2.0).unwrap();
@@ -2867,7 +3089,7 @@ mod tests {
                     "20-pano" => Tab::Clips,
                     "21-araclar" => Tab::Tools,
                     "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" | "36-ada" | "37-ada-gece" | "38-ada-firtina" | "39-ada-ilk" => Tab::Focus,
-                    "10-raf" | "11-raf-bos" => Tab::Shelf,
+                    "10-raf" | "11-raf-bos" | "40-telefon" | "41-donustur" => Tab::Shelf,
                     "12-tema" => Tab::Look,
                     _ => Tab::Home,
                 },
@@ -2895,7 +3117,17 @@ mod tests {
                 usage: &log,
                 today: 155_506,
                 week: false,
-                shelf: if name == "10-raf" { &shelf } else { &[] },
+                shelf: if ["10-raf", "40-telefon", "41-donustur"].contains(&name) { &shelf } else { &[] },
+                shelf_page: match name {
+                    "40-telefon" => ShelfPage::Phone,
+                    "41-donustur" => ShelfPage::Convert,
+                    _ => ShelfPage::Files,
+                },
+                phone_url: "http://192.168.1.34:51877/kX7mQ2vR9tBnW4sL/",
+                phone: &on_phone,
+                phone_skip: &shelf[1..2],
+                convert_pick: "D:\\Videolar\\tatil videosu.mp4",
+                convert: Some(&converting),
                 moving: false,
                 drop_over: false,
                 clips: &clips,
@@ -2964,6 +3196,8 @@ mod tests {
             assert_eq!(has(Action::Answer(false)), name == "28-soru", "{name}");
             assert_eq!(has(Action::CalendarDay(155_506)), name == "31-takvim", "{name}");
             assert_eq!(has(Action::IslandPage), v.island.is_some() || ["23-odak-plan", "24-odak", "30-birakma", "35-atla"].contains(&name), "{name}");
+            assert_eq!(has(Action::PhoneToggle(1)), name == "40-telefon", "{name}");
+            assert_eq!((has(Action::Convert(Recipe::Mp3)), has(Action::ConvertStop)), (name == "41-donustur", name == "41-donustur"), "{name}");
             assert_eq!(has(Action::SkipYes), name == "35-atla", "{name}");
             assert_eq!(has(Action::MarksSave), name == "32-sonuc", "{name}");
             assert_eq!(has(Action::NotionConnect), name == "33-notion", "{name}");

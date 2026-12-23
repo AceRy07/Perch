@@ -27,6 +27,8 @@ While it is a line it uses no measurable processor time.
 | **Batteries** | Wireless mice, headphones, controllers and your laptop. The line turns orange when one is low. |
 | **Screen time** | Today and the last 7 days, in front and in the background. |
 | **File shelf** | Drop files on the line, drag them out somewhere else. |
+| **Send to phone** | Scan a QR code and download the files on the shelf over your own Wi-Fi, or send files back. Nothing leaves your network. |
+| **Convert** | Video, sound, pictures and GIFs, using [FFmpeg](https://ffmpeg.org) if you have it. |
 | **Blender** | The line fills up while a render runs, and tells you when it is done. |
 | **Focus** | A study plan with a clock, a daily report, and a small island that grows as you study. Closes the apps you block, silences notifications, and with the small browser extension in the `eklenti` folder also closes Instagram and YouTube Shorts. |
 | **Looks** | Four themes, six colours, and backgrounds that move with the sound. |
@@ -95,6 +97,7 @@ words on screen are in [`src/lang.rs`](src/lang.rs).
 
 ## Thanks
 
+[qrcodegen](https://www.nayuki.io/page/qr-code-generator-library) draws the QR codes.
 [mxw](https://github.com/korkje/mxw), [OpenRazer](https://github.com/openrazer/openrazer)
 and the Linux HID++ driver for documenting how these devices talk, and
 [VirtualDesktop](https://github.com/MScholtes/VirtualDesktop) for the desktop
