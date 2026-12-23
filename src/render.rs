@@ -8,6 +8,7 @@ use crate::cover::{self, Cover};
 use crate::focus::Focus;
 use crate::lang::{self, english, percent, t};
 use crate::logic::*;
+use crate::notion::{Fail, Status};
 use crate::plan::{Timer, Todo};
 use crate::report::{Calendar, Race, Report, WEEKS, month_name};
 use crate::rules::{Rules, Verdict, exe_of};
@@ -91,6 +92,17 @@ pub enum Action {
     ReportPage,
     ReportCopy,
     CalendarPage,
+    /// Rapordaki dersin sonucunu yaz.
+    ReportRow(usize),
+    /// Açık formun kutusu.
+    FormField(usize),
+    MarksSave,
+    MarksSkip,
+    NotionPage,
+    NotionSite,
+    NotionConnect,
+    NotionTable,
+    NotionLeave,
     CalendarDay(i64),
     /// Önceki (-1) veya sonraki (1) gün.
     ReportDay(i8),
@@ -243,6 +255,13 @@ pub struct View<'a> {
     pub report: Option<&'a Report>,
     pub calendar: Option<&'a Calendar>,
     pub race: Option<Race>,
+    /// Sonucu yazılan dersin adı.
+    pub marking: Option<&'a str>,
+    pub notion: &'a Status,
+    pub notion_open: bool,
+    /// Açık formun kutuları ve yazılanı.
+    pub form: &'a [String; 4],
+    pub form_at: usize,
     pub worked_today: u32,
     /// Bugün ders dışında en çok vakit alan site.
     pub top_site: Option<(&'a str, u32)>,
@@ -1489,6 +1508,91 @@ impl Renderer {
         }
     }
 
+    /// Soru dersinden sonra doğru, yanlış, boş ve not.
+    fn marking(&self, title: &str, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (190.0, v.shape.y + 14.0, 420.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Sonucun"), &self.fonts.center, Rect::new(x, y + 14.0, w, 22.0), look.muted, f);
+        self.text(title, &self.fonts.now, Rect::new(x, y + 38.0, w, 28.0), look.text, f);
+        let names = [t("Doğru"), t("Yanlış"), t("Boş soru")];
+        for (i, name) in names.into_iter().enumerate() {
+            let r = Rect::new(x + i as f32 * 143.0, y + 88.0, 134.0, 22.0);
+            self.text(name, &self.fonts.small, Rect { x: r.x + 4.0, ..r }, look.muted, f);
+            self.form_field(i, Rect { y: r.y + 24.0, h: 36.0, ..r }, "0", false, v, hits);
+        }
+        self.text(t("Not"), &self.fonts.small, Rect::new(x + 4.0, y + 162.0, w, 22.0), look.muted, f);
+        self.form_field(3, Rect::new(x, y + 186.0, w, 36.0), t("İstersen kısa bir not"), false, v, hits);
+        let hint = t("Hepsini boş geçebilirsin. Tab ile sonraki kutuya geç, Enter ile kaydet.");
+        self.text(hint, &self.fonts.center, Rect::new(x - 60.0, y + 232.0, w + 120.0, 22.0), look.muted, f);
+        self.pill(t("Kaydet"), Action::MarksSave, true, Rect::new(x, y + 268.0, 276.0, 36.0), v, hits);
+        self.pill(t("Geç"), Action::MarksSkip, false, Rect::new(x + 286.0, y + 268.0, 134.0, 36.0), v, hits);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn form_field(&self, i: usize, r: Rect, hint: &str, secret: bool, v: &View, hits: &mut Vec<Hit>) {
+        let hidden = "•".repeat(v.form[i].chars().count().min(40));
+        let shown = if secret { &hidden } else { &v.form[i] };
+        self.field(r, shown, hint, v.typing && v.form_at == i, v);
+        hits.push(Hit { area: r, track: r, action: Action::FormField(i) });
+    }
+
+    fn notion(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Notion'a aktarma"), &self.fonts.header, Rect::new(x, y, 300.0, 26.0), look.muted, f);
+        self.pill(t("Geri"), Action::NotionPage, false, Rect::new(x + w - 70.0, y, 70.0, 26.0), v, hits);
+        let about = t("Biten dersler Notion'da bir tabloya yazılır. Molalar gitmez.");
+        self.text(about, &self.fonts.body, Rect::new(x, y + 34.0, w, 24.0), look.text, f);
+        let problem = v.notion.fail.as_ref().map(|fail| match fail {
+            Fail::Offline => t("İnternet yok, gelince gönderilecek.").to_string(),
+            Fail::Slow(_) => t("Notion biraz beklememizi istedi, yeniden denenecek.").to_string(),
+            Fail::Key => t("Anahtar kabul edilmedi. Tamamını kopyaladığından emin ol.").to_string(),
+            Fail::Access => t("Bu sayfaya izin yok. 3. adımı kontrol et.").to_string(),
+            Fail::Link => t("Linkte sayfa bulunamadı. Sayfanın linkini kopyala.").to_string(),
+            Fail::Refused(why) => format!("{}: {why}", t("Notion kabul etmedi")),
+        });
+        if v.notion.connected {
+            let r = Rect::new(x, y + 92.0, w, 28.0);
+            let good = t("Bağlı. Biten dersler kendiliğinden gönderilir.");
+            self.text(good, &self.fonts.now, r, self.accent(v, 0.55), f);
+            let line = match (&problem, v.notion.waiting) {
+                (Some(p), n) => format!("{p} ({}: {n})", t("Notion'da bekleyen")),
+                (None, n) => format!("{}: {n}", t("Notion'da bekleyen")),
+            };
+            self.text(&line, &self.fonts.center, Rect { y: r.y + 34.0, h: 22.0, ..r }, look.muted, f);
+            let r = Rect::new(x + 180.0, y + 172.0, 184.0, 34.0);
+            self.pill(t("Tabloyu aç"), Action::NotionTable, true, r, v, hits);
+            self.pill(t("Bağlantıyı kes"), Action::NotionLeave, false, Rect { x: r.x + 196.0, ..r }, v, hits);
+        } else {
+            let steps = [
+                t("1. Bağlantı sayfasını aç, \"New connection\" ile bir tane oluştur."),
+                t("2. Kimlik olarak \"API token\" seç, \"Configuration\" sekmesinden anahtarı kopyala."),
+                t("3. \"Content access\" sekmesinde yalnızca kayıtların gideceği sayfayı seç."),
+                t("4. Anahtarı ve o sayfanın linkini buraya yapıştır, Bağla'ya bas."),
+            ];
+            for (i, step) in steps.into_iter().enumerate() {
+                let r = Rect::new(x, y + 70.0 + i as f32 * 24.0, w - 190.0, 22.0);
+                self.text(step, &self.fonts.small, r, look.muted, f);
+            }
+            let r = Rect::new(x + w - 176.0, y + 68.0, 176.0, 28.0);
+            self.pill(t("Bağlantı sayfasını aç"), Action::NotionSite, false, r, v, hits);
+            let half = Rect::new(x, y + 180.0, 362.0, 36.0);
+            self.form_field(0, half, t("Anahtar (ntn_ ile başlar)"), true, v, hits);
+            self.form_field(1, Rect { x: x + 378.0, ..half }, t("Sayfanın linki"), false, v, hits);
+            let r = Rect::new(x + 270.0, y + 230.0, 200.0, 34.0);
+            if v.notion.busy {
+                self.text(t("Bağlanıyor…"), &self.fonts.center, r, look.text, f);
+            } else {
+                self.pill(t("Bağla"), Action::NotionConnect, true, r, v, hits);
+            }
+            if let Some(p) = problem.filter(|_| !v.notion.busy) {
+                self.text(&p, &self.fonts.center, Rect::new(x, y + 272.0, w, 22.0), DANGER, f);
+            }
+        }
+        let safe = t("Anahtar Windows'un kasasında saklanır, dosyaya yazılmaz.");
+        self.text(safe, &self.fonts.center, Rect::new(x, y + 306.0, w, 22.0), look.muted, f);
+    }
+
     /// Bugünün özeti: ne kadar ders, ne kadar ders dışı. Tıklayınca rapor açılır.
     fn today(&self, x: f32, y: f32, w: f32, v: &View, hits: &mut Vec<Hit>) {
         let (look, f) = (self.look.get(), v.fade);
@@ -1622,9 +1726,22 @@ impl Renderer {
                 _ => (BOOK, look.muted),
             };
             self.text(glyph, &self.fonts.icon_small, Rect::new(x + 6.0, row.y + 2.0, 24.0, 24.0), c, f);
-            self.text(&l.title, &self.fonts.body, Rect::new(x + 36.0, row.y, w - 206.0, row.h), look.text, f);
+            let name = match l.marks {
+                Some([a, b, c]) if english() => format!("{}  ·  {a}R {b}W {c}B", l.title),
+                Some([a, b, c]) => format!("{}  ·  {a}D {b}Y {c}B", l.title),
+                None => l.title.clone(),
+            };
+            self.text(&name, &self.fonts.body, Rect::new(x + 36.0, row.y, w - 190.0, row.h), look.text, f);
+            if !l.id.is_empty() {
+                let action = Action::ReportRow(i);
+                if v.hover == Some(action) {
+                    self.set(look.rail, f);
+                    unsafe { self.canvas().DrawRoundedRectangle(&rounded(row, 8.0), &self.brush, 1.5, None) };
+                }
+                hits.push(Hit { area: row, track: row, action });
+            }
             let time = format!("{} / {}", usage::fmt_secs(l.worked), usage::fmt_secs(l.planned));
-            self.text(&time, &self.fonts.small_right, Rect::new(x + w - 166.0, row.y, 156.0, row.h), look.muted, f);
+            self.text(&time, &self.fonts.small_right, Rect::new(x + w - 150.0, row.y, 140.0, row.h), look.muted, f);
         }
 
         // Özet
@@ -1660,7 +1777,14 @@ impl Renderer {
         }
         let wide = Rect::new(x + 20.0, y + 262.0, w - 40.0, 32.0);
         self.pill(t("Raporu kopyala"), Action::ReportCopy, true, wide, v, hits);
-        self.pill(t("Geri"), Action::ReportPage, false, Rect { y: y + 302.0, ..wide }, v, hits);
+        let notion = match (v.notion.connected, v.notion.waiting) {
+            (false, _) => t("Notion'a bağla").to_string(),
+            (_, 0) => t("Notion bağlı").to_string(),
+            (_, n) => format!("{}: {n}", t("Notion'da bekleyen")),
+        };
+        let low = Rect { y: y + 302.0, ..wide };
+        self.pill(&notion, Action::NotionPage, false, Rect { w: low.w - 78.0, ..low }, v, hits);
+        self.pill(t("Geri"), Action::ReportPage, false, Rect { x: low.x + low.w - 70.0, w: 70.0, ..low }, v, hits);
     }
 
     /// İzinli ve yasaklı programlar; yanında listede olmayan açık programlar.
@@ -1729,6 +1853,12 @@ impl Renderer {
     fn focus(&self, v: &View, hits: &mut Vec<Hit>) {
         if v.rules_open {
             return self.rules(v, hits);
+        }
+        if let Some(title) = v.marking {
+            return self.marking(title, v, hits);
+        }
+        if v.notion_open {
+            return self.notion(v, hits);
         }
         if let Some(calendar) = v.calendar {
             return self.calendar(calendar, v, hits);
@@ -2518,6 +2648,9 @@ mod tests {
             ("24-odak", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("29-rapor", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("31-takvim", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("32-sonuc", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("33-notion", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("34-notion-bagli", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("30-birakma", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("27-kurallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("28-soru", Mode::Strip, Some(&track), &full, Theme::Purple, calm, None),
@@ -2587,7 +2720,13 @@ mod tests {
             planned: planned * 60,
             done: 1 - quit,
             quit,
+            id: "x".into(),
+            marks: (quit == 1).then_some([28, 6, 2]),
         };
+        let marks_form = ["28", "6", "", ""].map(String::from);
+        let notion_form = ["ntn_ornek_anahtar_000000000", "https://www.notion.so/Odak-Kayitlari-1234", "", ""].map(String::from);
+        let unlinked = Status { fail: Some(Fail::Access), ..Default::default() };
+        let linked = Status { connected: true, waiting: 2, fail: Some(Fail::Offline), ..Default::default() };
         let mut calendar = Calendar { today: 155_506, ..Default::default() };
         for i in 0..150i64 {
             let n = (i * i * 7 + i * 13) % 11;
@@ -2642,7 +2781,7 @@ mod tests {
                     "9-sure" => Tab::Usage,
                     "20-pano" => Tab::Clips,
                     "21-araclar" => Tab::Tools,
-                    "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" => Tab::Focus,
+                    "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" => Tab::Focus,
                     "10-raf" | "11-raf-bos" => Tab::Shelf,
                     "12-tema" => Tab::Look,
                     _ => Tab::Home,
@@ -2679,13 +2818,18 @@ mod tests {
                 picked: &[[216, 90, 48], [122, 90, 220], [40, 170, 140]],
                 todos: &todos.0,
                 typed: "",
-                typing: name == "21-araclar",
+                typing: ["21-araclar", "32-sonuc"].contains(&name),
                 rules: &rules,
                 rules_open: name == "27-kurallar",
                 unlisted: &unlisted,
                 quiet_mode: name == "23-odak-plan",
                 quitting: (name == "30-birakma").then_some(43),
                 report: (name == "29-rapor").then_some(&report),
+                marking: (name == "32-sonuc").then_some("Matematik soru"),
+                notion: if name == "34-notion-bagli" { &linked } else { &unlinked },
+                notion_open: name.contains("-notion"),
+                form: if name == "32-sonuc" { &marks_form } else { &notion_form },
+                form_at: 1,
                 calendar: (name == "31-takvim").then_some(&calendar),
                 race: Some(Race { average: false, then: 2400, now: 1680 }),
                 worked_today: 1680,
@@ -2725,6 +2869,9 @@ mod tests {
             let told = v.notice.is_some() || v.ask.is_some();
             assert_eq!(has(Action::Answer(false)), name == "28-soru", "{name}");
             assert_eq!(has(Action::CalendarDay(155_506)), name == "31-takvim", "{name}");
+            assert_eq!(has(Action::MarksSave), name == "32-sonuc", "{name}");
+            assert_eq!(has(Action::NotionConnect), name == "33-notion", "{name}");
+            assert_eq!(has(Action::ReportRow(1)), name == "29-rapor", "{name}");
             assert_eq!(has(Action::ReportCopy), name == "29-rapor", "{name}");
             assert_eq!((has(Action::FocusStay), has(Action::FocusQuit)), (name == "30-birakma", false), "{name}");
             assert_eq!(has(Action::Extension), name == "27-kurallar", "{name}");

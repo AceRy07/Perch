@@ -52,5 +52,7 @@ cihazları hiçbir uygulama gösteremez.
 
 ## Gizlilik
 
-PCBar internete çıkmaz. Ayarlar, arama için dosya adları, ekran süresi, raf ve
+PCBar internete tek bir şey için, o da sen bağlarsan çıkar: biten derslerini
+kendi Notion'una yazmak için. Anahtarı Windows Kimlik Bilgisi Yöneticisi'nde
+durur. Ayarlar, arama için dosya adları, ekran süresi, raf ve
 son açtıkların yalnızca kendi klasöründe durur.

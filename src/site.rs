@@ -65,7 +65,8 @@ fn state(lesson: Option<(f64, &str, &str)>) -> String {
     }
 }
 
-fn json(s: &str) -> String {
+/// JSON metninin içine güvenle yazılacak hali.
+pub fn json(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '"' | '\\' => format!("\\{c}"),

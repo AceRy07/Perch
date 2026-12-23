@@ -19,6 +19,7 @@ mod keeper;
 mod lang;
 mod logic;
 mod media;
+mod notion;
 mod plan;
 mod quiet;
 mod render;
@@ -86,6 +87,8 @@ const WM_CAPTURE: u32 = WM_APP + 9;
 const QUIT_WAIT: u64 = 60;
 const QUIT_FOR: u64 = 300;
 const WM_FOCUS: u32 = WM_APP + 10;
+const WM_NOTION: u32 = WM_APP + 11;
+const NOTION_SITE: &str = "https://app.notion.com/developers/connections";
 /// Cevaplanmayan soru şeritte bu kadar kalır, sonra yeniden sorulur.
 const ASK_FOR: Duration = Duration::from_secs(25);
 
@@ -126,6 +129,8 @@ enum Ask {
     Stuck { exe: String, name: String },
     /// Beş dakikada bu kadar program değiştirildi.
     Distracted(usize),
+    /// Biten dersin sonucu.
+    Marks { id: String, title: String },
 }
 
 impl Ask {
@@ -133,6 +138,7 @@ impl Ask {
         match self {
             Ask::Unknown { name, .. } => format!("{name} {}", lang::t("listende yok, izin verilsin mi?")),
             Ask::Stuck { name, .. } => format!("{name} {}", lang::t("kapanmıyor. Zorla kapatılsın mı?")),
+            Ask::Marks { title, .. } => format!("{title} {}", lang::t("bitti. Doğru ve yanlışını yazar mısın?")),
             Ask::Distracted(n) if lang::english() => format!("You switched apps {n} times in 5 minutes. Need a break?"),
             Ask::Distracted(n) => format!("5 dakikada {n} kez program değiştirdin, mola mı lazım?"),
         }
@@ -143,6 +149,7 @@ impl Ask {
             Ask::Unknown { .. } => (lang::t("İzin ver"), lang::t("Yasakla")),
             Ask::Stuck { .. } => (lang::t("Zorla kapat"), lang::t("Bırak")),
             Ask::Distracted(_) => (lang::t("Mola ver"), lang::t("Devam et")),
+            Ask::Marks { .. } => (lang::t("Yaz"), lang::t("Geç")),
         }
     }
 }
@@ -247,6 +254,14 @@ struct App {
     /// Açık raporun günü.
     report_day: Option<i64>,
     calendar_open: bool,
+    notion: notion::Status,
+    notion_shared: Arc<Mutex<notion::Status>>,
+    notion_tx: Sender<notion::Cmd>,
+    notion_open: bool,
+    /// Sonucu yazılan ders: kimliği ve adı.
+    marking: Option<(String, String)>,
+    form: [String; 4],
+    form_at: usize,
     attention: attention::Attention,
     /// Yarışta geride miydi; öne geçince bir kez kutlanır.
     behind: bool,
@@ -319,7 +334,7 @@ impl App {
         };
         let pos = self.seek_preview.or(self.track.as_ref().map(|t| t.position_at(now()))).unwrap_or(0.0);
         let usage = self.usage.lock().unwrap();
-        let report = self.report_day.map(|day| Report::new(&self.focus.history, usage.sites(day), day));
+        let report = self.report_day.map(|day| Report::new(&self.focus.history, &self.focus.marks, usage.sites(day), day));
         let (now, today) = (blender::now(), usage::today());
         let focus = self.tab == Tab::Focus;
         let worked_today = if focus { self.focus.worked_today(now, today) } else { 0 };
@@ -383,6 +398,11 @@ impl App {
             quiet_mode: self.quiet_mode,
             quitting: self.quitting.map(|q| QUIT_WAIT.saturating_sub(q.0.elapsed().as_secs()) as u32),
             report: report.as_ref(),
+            marking: self.marking.as_ref().map(|m| m.1.as_str()),
+            notion: &self.notion,
+            notion_open: self.notion_open,
+            form: &self.form,
+            form_at: self.form_at,
             calendar: calendar.as_ref(),
             race,
             worked_today,
@@ -492,9 +512,7 @@ impl App {
         }
         if self.mode == Mode::Panel {
             self.leave_search();
-            self.rules_open = false;
-            self.report_day = None;
-            self.calendar_open = false;
+            self.close_pages();
             self.tab = Tab::Home;
         }
         self.carry = None;
@@ -524,9 +542,7 @@ impl App {
             return;
         }
         self.leave_search();
-        self.rules_open = false;
-        self.report_day = None;
-        self.calendar_open = false;
+        self.close_pages();
         self.tab = tab;
         self.scroll = 0;
         self.hover = None;
@@ -592,6 +608,7 @@ impl App {
         match self.tab {
             Tab::Search => Some(&mut self.query),
             Tab::Tools if self.typing => Some(&mut self.typed),
+            Tab::Focus if self.typing && self.form_open() => Some(&mut self.form[self.form_at]),
             Tab::Focus if self.typing => Some(&mut self.draft),
             _ => None,
         }
@@ -691,7 +708,94 @@ impl App {
     }
 
     fn report_on(&self, day: i64) -> Report {
-        Report::new(&self.focus.history, self.usage.lock().unwrap().sites(day), day)
+        Report::new(&self.focus.history, &self.focus.marks, self.usage.lock().unwrap().sites(day), day)
+    }
+
+    /// Odak sekmesinin alt sayfaları. Yazılanlar, anahtar dahil, silinir.
+    fn close_pages(&mut self) {
+        self.rules_open = false;
+        self.report_day = None;
+        self.calendar_open = false;
+        self.close_form();
+    }
+
+    fn close_form(&mut self) {
+        self.notion_open = false;
+        self.marking = None;
+        self.form = Default::default();
+        self.form_at = 0;
+    }
+
+    fn form_open(&self) -> bool {
+        self.marking.is_some() || (self.notion_open && !self.notion.connected)
+    }
+
+    fn open_marks(&mut self, id: String, title: String) {
+        self.set_tab(Tab::Focus);
+        self.close_form();
+        let m = self.focus.marks.get(&id).cloned().unwrap_or_default();
+        let n = |v: Option<u32>| v.map_or(String::new(), |v| v.to_string());
+        self.form = [n(m.right), n(m.wrong), n(m.blank), m.note];
+        self.marking = Some((id, title));
+        self.write_form(0);
+        if self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    /// Klavyeyi formun kutusuna verir.
+    fn write_form(&mut self, i: usize) {
+        self.form_at = i;
+        if !std::mem::replace(&mut self.typing, true) {
+            self.take_keyboard();
+        }
+    }
+
+    fn save_marks(&mut self) {
+        let Some((id, _)) = self.marking.clone() else { return };
+        let n = |s: &String| s.trim().parse::<u32>().ok().filter(|n| *n < 10_000);
+        let [a, b, c, note] = &self.form;
+        let marks = focus::Marks { right: n(a), wrong: n(b), blank: n(c), note: note.trim().to_string() };
+        self.focus.set_marks(&id, marks);
+        self.send_to_notion();
+        self.leave_search();
+        self.close_form();
+        self.go(Mode::Line);
+        self.tell(lang::t("Sonuç kaydedildi").into());
+    }
+
+    fn connect_notion(&mut self) {
+        let [key, link, ..] = self.form.clone();
+        self.notion = notion::Status { busy: true, ..Default::default() };
+        let _ = self.notion_tx.send(notion::Cmd::Connect { key, link });
+        self.redraw();
+    }
+
+    /// Bağlı değilse yalnızca elde tutulur, hiçbir yere gitmez.
+    fn send_to_notion(&self) {
+        let _ = self.notion_tx.send(notion::Cmd::Sync(self.focus.entries()));
+    }
+
+    fn on_notion(&mut self) {
+        let new = self.notion_shared.lock().unwrap().clone();
+        if new.connected && !self.notion.connected && self.notion_open {
+            // Anahtar artık kasada, ekrandaki kopyası gitsin.
+            self.leave_search();
+            self.form = Default::default();
+        }
+        self.notion = new;
+        if self.tab == Tab::Focus && self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    /// Biten derste soru çözüldüyse sonucunu sorar; video dersinde sormaz.
+    fn ask_marks(&mut self) {
+        let Some(r) = self.focus.history.last() else { return };
+        let video = r.title.to_lowercase().contains("video");
+        if !r.rest && !video && r.outcome == focus::Outcome::Done && r.worked >= 60 {
+            self.asks.push((Ask::Marks { id: r.id(), title: r.title.clone() }, None));
+        }
     }
 
     /// Ders sırasında geriden gelip öne geçince haber verir.
@@ -760,7 +864,7 @@ impl App {
             rendering: self.render.job.is_some(),
         };
         if !working {
-            self.asks.clear();
+            self.asks.retain(|a| matches!(a.0, Ask::Marks { .. }));
         }
         usage::LESSON.store(working, std::sync::atomic::Ordering::Relaxed);
         self.site.publish(self.focus.lesson().map(|(end, task)| (end, self.rules.name.as_str(), task)));
@@ -807,8 +911,10 @@ impl App {
         {
             self.asks.remove(0);
         }
-        let Some((_, at @ None)) = self.asks.first_mut() else { return };
-        if self.mode == Mode::Panel {
+        let busy = self.notice.is_some();
+        let Some((ask, at @ None)) = self.asks.first_mut() else { return };
+        // Sonuç sorusu acele değildir, "sıradaki" haberi okunduktan sonra gelir.
+        if self.mode == Mode::Panel || (busy && matches!(ask, Ask::Marks { .. })) {
             return;
         }
         *at = Some(Instant::now());
@@ -835,7 +941,8 @@ impl App {
                 self.focus.take_break(blender::now());
                 self.focus.save_session();
             }
-            (Ask::Stuck { .. } | Ask::Distracted(_), false) => {}
+            (Ask::Marks { id, title }, true) => return self.open_marks(id, title),
+            (Ask::Stuck { .. } | Ask::Distracted(_) | Ask::Marks { .. }, false) => {}
         }
         self.sync_order();
         self.show_ask();
@@ -846,6 +953,10 @@ impl App {
         self.check_race();
         self.sync_order();
         self.focus.save_session();
+        if matches!(event, Some(focus::Event::Next(..) | focus::Event::Finished)) {
+            self.ask_marks();
+        }
+        self.send_to_notion();
         if self.editing.is_some_and(|i| !self.focus.free(i)) {
             self.stop_editing();
         }
@@ -950,6 +1061,19 @@ impl App {
     }
 
     fn on_key(&mut self, key: VIRTUAL_KEY) {
+        if self.typing && self.tab == Tab::Focus && self.form_open() {
+            match key {
+                VK_TAB => {
+                    let count = if self.marking.is_some() { 4 } else { 2 };
+                    self.form_at = (self.form_at + 1) % count;
+                    self.redraw();
+                }
+                VK_RETURN if self.marking.is_some() => self.save_marks(),
+                VK_RETURN => self.connect_notion(),
+                _ => {}
+            }
+            return;
+        }
         if self.typing && key == VK_RETURN && self.tab == Tab::Focus {
             // Anlaşılmayan yazı kutuda kalır, kaybolmaz.
             if let Some(task) = focus::parse_task(&self.draft) {
@@ -1462,6 +1586,32 @@ impl App {
                     return;
                 }
             }
+            Action::ReportRow(i) => {
+                let lines = self.report_day.map(|day| self.report_on(day).lines).unwrap_or_default();
+                if let Some(l) = lines.into_iter().nth(i) {
+                    return self.open_marks(l.id, l.title);
+                }
+            }
+            Action::FormField(i) => self.write_form(i),
+            Action::MarksSave => return self.save_marks(),
+            Action::MarksSkip => {
+                self.leave_search();
+                self.close_form();
+            }
+            Action::NotionPage => {
+                self.leave_search();
+                let open = !self.notion_open;
+                self.close_form();
+                self.notion_open = open;
+            }
+            Action::NotionSite => search::open(NOTION_SITE),
+            Action::NotionConnect => self.connect_notion(),
+            Action::NotionTable => {
+                if focus::is_link(&self.notion.url) {
+                    search::open(&self.notion.url);
+                }
+            }
+            Action::NotionLeave => drop(self.notion_tx.send(notion::Cmd::Disconnect)),
             Action::CalendarPage => {
                 self.calendar_open = !self.calendar_open;
                 self.scroll = 0;
@@ -1926,6 +2076,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SEARCH => with_app(App::on_results),
         WM_RENDER => with_app(App::on_render),
         WM_FOCUS => with_app(App::on_enforced),
+        WM_NOTION => with_app(App::on_notion),
         WM_CLIPBOARDUPDATE => with_app(App::on_clipboard),
         WM_CLIP => with_app(App::on_arrived),
         WM_CAPTURE => {
@@ -2068,6 +2219,13 @@ fn main() -> Result<()> {
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_RENDER, WPARAM(0), LPARAM(0));
         });
 
+        let notion_shared = Arc::new(Mutex::new(notion::Status::default()));
+        let slot = notion_shared.clone();
+        let notion_tx = notion::start(move |status| {
+            *slot.lock().unwrap() = status;
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_NOTION, WPARAM(0), LPARAM(0));
+        });
+
         let enforced = Arc::new(Mutex::new(Vec::new()));
         let slot = enforced.clone();
         let order_tx = enforce::start(move |event| {
@@ -2164,6 +2322,13 @@ fn main() -> Result<()> {
             quitting: None,
             report_day: None,
             calendar_open: false,
+            notion: Default::default(),
+            notion_shared,
+            notion_tx,
+            notion_open: false,
+            marking: None,
+            form: Default::default(),
+            form_at: 0,
             attention: Default::default(),
             behind: false,
             quiet_mode: settings::data_file(QUIET_FILE).exists(),
@@ -2182,6 +2347,7 @@ fn main() -> Result<()> {
             notice: None,
         };
         app.read_tones();
+        app.send_to_notion();
         app.read_paper();
         app.place();
         APP.with(|a| *a.borrow_mut() = Some(app));

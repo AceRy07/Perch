@@ -201,7 +201,8 @@ pub fn read(hwnd: HWND) -> Option<Raw> {
             return None;
         }
         if let Some(t) = text() {
-            let fits = !t.trim().is_empty() && t.len() <= LONGEST;
+            // Anahtar geçmişte durmasın.
+            let fits = !t.trim().is_empty() && t.len() <= LONGEST && !crate::notion::is_key(&t);
             return fits.then_some(Raw::Ready(Data::Text(t)));
         }
         if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {

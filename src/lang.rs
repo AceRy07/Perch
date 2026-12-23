@@ -153,6 +153,45 @@ const TABLE: &[(&str, &str)] = &[
     ("Artık bırakabilirsin", "You can quit now"),
     ("Odak", "Focus"),
     ("Rapor", "Report"),
+    ("doğru", "right"),
+    ("yanlış", "wrong"),
+    ("boş", "blank"),
+    ("Doğru", "Right"),
+    ("Yanlış", "Wrong"),
+    ("Boş soru", "Blank"),
+    ("Not", "Note"),
+    ("İstersen kısa bir not", "A short note, if you like"),
+    ("Kaydet", "Save"),
+    ("Geç", "Skip"),
+    ("Yaz", "Write"),
+    ("bitti. Doğru ve yanlışını yazar mısın?", "is done. Write your score?"),
+    ("Sonucun", "Your score"),
+    ("Hepsini boş geçebilirsin. Tab ile sonraki kutuya geç, Enter ile kaydet.", "You can leave any of them empty. Tab moves on, Enter saves."),
+    ("Sonuç kaydedildi", "Score saved"),
+    ("Notion'a bağla", "Connect Notion"),
+    ("Notion bağlı", "Notion connected"),
+    ("Notion'da bekleyen", "Waiting for Notion"),
+    ("Notion'a aktarma", "Notion export"),
+    ("Biten dersler Notion'da bir tabloya yazılır. Molalar gitmez.", "Finished lessons go to a table in your Notion. Breaks do not."),
+    ("1. Bağlantı sayfasını aç, \"New connection\" ile bir tane oluştur.", "1. Open the connections page and create one with \"New connection\"."),
+    ("2. Kimlik olarak \"API token\" seç, \"Configuration\" sekmesinden anahtarı kopyala.", "2. Choose \"API token\", then copy the token from the \"Configuration\" tab."),
+    ("3. \"Content access\" sekmesinde yalnızca kayıtların gideceği sayfayı seç.", "3. In \"Content access\" pick only the page that should hold the log."),
+    ("4. Anahtarı ve o sayfanın linkini buraya yapıştır, Bağla'ya bas.", "4. Paste the token and that page's link here, then press Connect."),
+    ("Bağlantı sayfasını aç", "Open connections page"),
+    ("Anahtar (ntn_ ile başlar)", "Token (starts with ntn_)"),
+    ("Sayfanın linki", "Link of the page"),
+    ("Bağla", "Connect"),
+    ("Bağlanıyor…", "Connecting…"),
+    ("Bağlı. Biten dersler kendiliğinden gönderilir.", "Connected. Finished lessons are sent by themselves."),
+    ("Tabloyu aç", "Open table"),
+    ("Bağlantıyı kes", "Disconnect"),
+    ("Anahtar Windows'un kasasında saklanır, dosyaya yazılmaz.", "The token is kept in Windows Credential Manager, never in a file."),
+    ("İnternet yok, gelince gönderilecek.", "No internet. It will be sent later."),
+    ("Notion biraz beklememizi istedi, yeniden denenecek.", "Notion asked to slow down. It will retry."),
+    ("Anahtar kabul edilmedi. Tamamını kopyaladığından emin ol.", "The token was refused. Make sure you copied all of it."),
+    ("Bu sayfaya izin yok. 3. adımı kontrol et.", "No access to this page. Check step 3."),
+    ("Linkte sayfa bulunamadı. Sayfanın linkini kopyala.", "No page in this link. Copy the page's link."),
+    ("Notion kabul etmedi", "Notion refused it"),
     ("Bugün çalıştın", "Studied today"),
     ("Kısa mola", "Short break"),
     ("Mola bitti, derse dön", "Break over, back to work"),
@@ -247,8 +286,9 @@ mod tests {
         for file in std::fs::read_dir("src").unwrap().flatten() {
             let code = std::fs::read_to_string(file.path()).unwrap();
             for part in code.split(" t(\"").skip(1).chain(code.split("(t(\"").skip(1)).chain(code.split("{t(\"").skip(1)) {
-                let text = part.split('"').next().unwrap();
-                if !TABLE.iter().any(|p| p.0 == text) && text != "..." {
+                let part = part.replace("\\\"", "\u{1}");
+                let text = &part.split('"').next().unwrap().replace('\u{1}', "\"");
+                if !TABLE.iter().any(|p| p.0 == *text) && *text != "..." {
                     missing.push(text.to_string());
                 }
             }

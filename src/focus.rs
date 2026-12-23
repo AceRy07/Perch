@@ -3,11 +3,14 @@
 
 use crate::logic::fold_into;
 use crate::settings::data_file;
+use std::collections::HashMap;
 
 const PLAN_FILE: &str = "odak-plan.txt";
 const SESSION_FILE: &str = "odak-oturum.txt";
 /// Biten görevler; gün sonu raporu buradan çıkar.
 const HISTORY_FILE: &str = "odak-gecmis.txt";
+/// Doğru, yanlış, boş ve notlar; aynı dersin son satırı geçerlidir.
+const MARKS_FILE: &str = "odak-sonuc.txt";
 /// Bundan uzun kopukluk, bilgisayarın kapalı veya uykuda olduğunu gösterir.
 const AWAY: f64 = 60.0;
 const SAVE_EVERY: f64 = 20.0;
@@ -56,6 +59,7 @@ pub struct Focus {
     session: Option<Session>,
     saved: f64,
     pub history: Vec<Record>,
+    pub marks: HashMap<String, Marks>,
 }
 
 /// Yazılan satırdan görev: "Matematik videosu 40 https://…"
@@ -145,7 +149,8 @@ impl Focus {
         // Plan elle değiştirildiyse artık olmayan bir görevde kalınmasın.
         let session = Session::parse(&read(SESSION_FILE)).filter(|s| s.done.len() < plan.len());
         let history = read(HISTORY_FILE).lines().filter_map(Record::parse).collect();
-        Self { plan, session, saved: 0.0, history }
+        let marks = read(MARKS_FILE).lines().filter_map(Marks::parse).collect();
+        Self { plan, session, saved: 0.0, history, marks }
     }
 
     pub fn save_plan(&self) {
@@ -268,6 +273,39 @@ impl Focus {
     pub fn worked_today(&self, now: f64, today: i64) -> u32 {
         let before: u32 = self.history.iter().filter(|r| r.day == today && !r.rest).map(|r| r.worked).sum();
         before + if self.studying() { self.worked(now) as u32 } else { 0 }
+    }
+
+    pub fn set_marks(&mut self, id: &str, marks: Marks) {
+        use std::io::Write;
+        if !cfg!(test)
+            && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_file(MARKS_FILE))
+        {
+            let _ = f.write_all(marks.line(id).as_bytes());
+        }
+        self.marks.insert(id.to_string(), marks);
+    }
+
+    /// Notion'a gidecek dersler; molalar ve eski biçimli kayıtlar hariç.
+    pub fn entries(&self) -> Vec<crate::notion::Entry> {
+        let lesson = |r: &&Record| !r.rest && r.outcome != Outcome::Old;
+        let entry = |r: &Record| {
+            let m = self.marks.get(&r.id()).cloned().unwrap_or_default();
+            crate::notion::Entry {
+                id: r.id(),
+                title: r.title.clone(),
+                day: crate::usage::date(r.day),
+                start: r.start,
+                end: r.end,
+                planned: r.minutes,
+                worked: r.worked,
+                quit: r.outcome == Outcome::Quit,
+                right: m.right,
+                wrong: m.wrong,
+                blank: m.blank,
+                note: m.note,
+            }
+        };
+        self.history.iter().filter(lesson).map(entry).collect()
     }
 
     /// Süren görevi geçmişe ekler.
@@ -409,7 +447,33 @@ pub struct Record {
     pub title: String,
 }
 
+/// Soru çözülen derste kullanıcının yazdığı sonuç.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Marks {
+    pub right: Option<u32>,
+    pub wrong: Option<u32>,
+    pub blank: Option<u32>,
+    pub note: String,
+}
+
+impl Marks {
+    fn line(&self, id: &str) -> String {
+        let n = |v: Option<u32>| v.map_or(String::new(), |v| v.to_string());
+        format!("{id}\t{}\t{}\t{}\t{}\n", n(self.right), n(self.wrong), n(self.blank), self.note.replace(['\t', '\n'], " "))
+    }
+
+    fn parse(line: &str) -> Option<(String, Self)> {
+        let [id, right, wrong, blank, note] = line.splitn(5, '\t').collect::<Vec<_>>()[..] else { return None };
+        let n = |s: &str| s.parse().ok();
+        Some((id.into(), Self { right: n(right), wrong: n(wrong), blank: n(blank), note: note.into() }))
+    }
+}
+
 impl Record {
+    pub fn id(&self) -> String {
+        format!("{:.0}-{:.0}", self.start, self.end)
+    }
+
     fn line(&self) -> String {
         let how = if self.outcome == Outcome::Quit { "birakti" } else { "tamam" };
         format!(
@@ -470,7 +534,7 @@ impl Focus {
             let done = (0..at).map(|i| Done { start: start - 3000.0 * (at - i) as f64, worked: 60.0 }).collect();
             Session { done, start, end, seen: now, pause: None }
         });
-        Self { plan, session, saved: now_far(), history: Vec::new() }
+        Self { plan, session, saved: now_far(), ..Default::default() }
     }
 }
 
@@ -546,6 +610,22 @@ mod tests {
         let old = Record::parse("155584\t1798043439\t71\t40\t0\t\tMatematik").unwrap();
         assert_eq!((old.worked, old.outcome, old.title.as_str()), (71, Outcome::Old, "Matematik"));
         assert_eq!(Record::parse("bozuk"), None);
+    }
+
+    #[test]
+    fn marks_join_their_lesson() {
+        let mut f = day();
+        f.start(0.0);
+        f.next(1200.0);
+        f.next(1300.0);
+        f.stop(1360.0);
+        let id = f.history[0].id();
+        let m = Marks { right: Some(12), wrong: None, blank: Some(0), note: "a\tb".into() };
+        let (back_id, back) = Marks::parse(m.line(&id).trim_end()).unwrap();
+        assert_eq!((back_id, back.right, back.wrong, back.blank, back.note.as_str()), (id.clone(), Some(12), None, Some(0), "a b"));
+        f.set_marks(&id, m);
+        let e = f.entries();
+        assert_eq!((e.len(), e[0].right, e[0].quit, e[1].quit), (2, Some(12), false, true), "mola gitmez");
     }
 
     #[test]

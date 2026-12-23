@@ -68,7 +68,9 @@ a brand is one function in [`src/devices.rs`](src/devices.rs).
 
 ## Privacy
 
-PCBar never goes online. What it keeps stays in its own folder: settings, the
+PCBar goes online for one thing only, and only if you set it up: sending your
+finished lessons to your own Notion. The token for that is kept in Windows
+Credential Manager. What it keeps stays in its own folder: settings, the
 list of file names for search, screen time, the shelf, and the last things you
 opened. Delete the folder and it is all gone.
 

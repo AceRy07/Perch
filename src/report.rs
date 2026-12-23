@@ -1,6 +1,7 @@
 //! Gün sonu raporu: ne kadar çalışıldı, ne bitti, kaç kez bırakıldı.
 
-use crate::focus::{Outcome, Record};
+use crate::focus::{Marks, Outcome, Record};
+use std::collections::HashMap;
 use crate::lang::{english, t};
 use crate::usage::{date, day_name, fmt_secs};
 use std::collections::BTreeMap;
@@ -12,6 +13,10 @@ pub struct Line {
     pub planned: u32,
     pub done: u32,
     pub quit: u32,
+    /// O dersin son kaydı; sonuç buna yazılır.
+    pub id: String,
+    /// Doğru, yanlış, boş; hiç yazılmadıysa yok.
+    pub marks: Option<[u32; 3]>,
 }
 
 #[derive(Debug, PartialEq, Default)]
@@ -28,7 +33,7 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn new(records: &[Record], sites: Vec<(String, u32)>, day: i64) -> Self {
+    pub fn new(records: &[Record], marks: &HashMap<String, Marks>, sites: Vec<(String, u32)>, day: i64) -> Self {
         let mut out = Self { day, sites, ..Default::default() };
         for r in records.iter().filter(|r| r.day == day) {
             out.quits += (r.outcome == Outcome::Quit) as u32;
@@ -47,8 +52,23 @@ impl Report {
             line.planned += r.minutes * 60;
             line.done += (r.outcome == Outcome::Done) as u32;
             line.quit += (r.outcome == Outcome::Quit) as u32;
+            if r.outcome == Outcome::Old {
+                continue;
+            }
+            line.id = r.id();
+            if let Some(m) = marks.get(&line.id).filter(|m| m.right.or(m.wrong).or(m.blank).is_some()) {
+                let sum = line.marks.get_or_insert([0; 3]);
+                for (s, v) in sum.iter_mut().zip([m.right, m.wrong, m.blank]) {
+                    *s += v.unwrap_or(0);
+                }
+            }
         }
         out
+    }
+
+    /// "12 doğru, 3 yanlış, 1 boş"
+    pub fn marks_text([right, wrong, blank]: [u32; 3]) -> String {
+        format!("{right} {}, {wrong} {}, {blank} {}", t("doğru"), t("yanlış"), t("boş"))
     }
 
     pub fn day_text(&self) -> String {
@@ -73,6 +93,9 @@ impl Report {
             let mut time = format!("{} / {}", fmt_secs(l.worked), fmt_secs(l.planned));
             if l.quit > 0 {
                 time += &format!(" ({})", t("erken bırakıldı"));
+            }
+            if let Some(m) = l.marks {
+                time += &format!(" · {}", Self::marks_text(m));
             }
             line(&format!("- {}", l.title), time);
         }
@@ -261,7 +284,12 @@ mod tests {
             r(10, "Mat", 2400, false, Outcome::Done),
             r(10, "Tür", 60, false, Outcome::Old),
         ];
-        let x = Report::new(&all, vec![("YouTube".into(), 2700)], 10);
+        let mark = Marks { right: Some(12), wrong: Some(3), ..Default::default() };
+        let marks = HashMap::from([("0-0".to_string(), mark)]);
+        let x = Report::new(&all[..1], &marks, Vec::new(), 9);
+        assert_eq!(x.lines[0].marks, Some([12, 3, 0]));
+        assert!(x.text("").contains("12 doğru, 3 yanlış, 0 boş"));
+        let x = Report::new(&all, &HashMap::new(), vec![("YouTube".into(), 2700)], 10);
         assert_eq!((x.worked, x.rest, x.done, x.quits, x.lines.len()), (3960, 600, 1, 1, 2));
         assert_eq!((x.lines[0].worked, x.lines[0].planned), (3900, 4800));
         let text = x.text("DGS");
