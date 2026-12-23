@@ -51,6 +51,7 @@ pub struct Entry {
     /// Çalışılan saniye.
     pub worked: u32,
     pub quit: bool,
+    pub skipped: bool,
     pub right: Option<u32>,
     pub wrong: Option<u32>,
     pub blank: Option<u32>,
@@ -358,11 +359,13 @@ fn properties(e: &Entry, n: &[&str; 13]) -> String {
     let select = |s: &str| if s.is_empty() { "null".into() } else { format!(r#"{{"name":"{}"}}"#, json(s)) };
     let number = |v: Option<u32>| v.map_or("null".into(), |v| v.to_string());
     let date = |s: String| format!(r#"{{"start":"{s}"}}"#);
-    let status = match (n[0] == EN[0], e.quit) {
-        (false, false) => "Tamamlandı",
-        (false, true) => "Erken bırakıldı",
-        (true, false) => "Finished",
-        (true, true) => "Quit early",
+    let status = match (n[0] == EN[0], e.quit, e.skipped) {
+        (false, true, _) => "Erken bırakıldı",
+        (false, _, true) => "Atlandı",
+        (false, ..) => "Tamamlandı",
+        (true, true, _) => "Quit early",
+        (true, _, true) => "Skipped",
+        (true, ..) => "Finished",
     };
     let (y, m, d) = e.day;
     let values = [

@@ -93,6 +93,9 @@ pub enum Action {
     /// Bekleme bitti, gerçekten bırakır.
     FocusQuit,
     FocusNext,
+    /// Yarısı çalışılmamış görev için onay.
+    SkipYes,
+    SkipNo,
     ReportPage,
     ReportCopy,
     CalendarPage,
@@ -256,6 +259,8 @@ pub struct View<'a> {
     pub quiet_mode: bool,
     /// Bırakmak için kalan bekleme; 0 ise onay beklenir.
     pub quitting: Option<u32>,
+    /// "Gerçekten bitti mi?" soruluyor.
+    pub skipping: bool,
     pub report: Option<&'a Report>,
     pub calendar: Option<&'a Calendar>,
     pub race: Option<Race>,
@@ -1725,7 +1730,7 @@ impl Renderer {
             let mut c = self.accent(v, 0.55);
             c[3] = 0.22;
             self.fill(Rect { w: (row.w * share).max(8.0), ..row }, 8.0, c, f);
-            let (glyph, c) = match (l.quit, l.done) {
+            let (glyph, c) = match (l.quit + l.skipped, l.done) {
                 (1.., _) => (CROSS, LOW),
                 (_, 1..) => (CHECK, self.accent(v, 0.55)),
                 _ => (BOOK, look.muted),
@@ -1758,7 +1763,10 @@ impl Renderer {
             (t("Erken bırakma").to_string(), r.quits.to_string()),
             (t("Mola").to_string(), usage::fmt_secs(r.rest)),
         ];
-        for (site, secs) in r.sites.iter().take(3) {
+        if r.skips > 0 {
+            facts.insert(1, (t("Atlanan görev").to_string(), r.skips.to_string()));
+        }
+        for (site, secs) in r.sites.iter().take(if r.skips > 0 { 2 } else { 3 }) {
             facts.push((format!("{} {site}", t("Ders dışı")), usage::fmt_secs(*secs)));
         }
         for (i, (name, value)) in facts.iter().enumerate() {
@@ -2008,6 +2016,10 @@ impl Renderer {
         let done = Rect { w: (rail.w * (1.0 - v.focus.share(v.now))).max(6.0), ..rail };
         self.fill(done, 3.0, self.accent(v, 0.55), f);
         let after = match v.focus.plan.get(i + 1) {
+            _ if v.skipping => {
+                let (worked, planned) = v.focus.progress(v.now);
+                format!("{} {} / {}", t("Gerçekten bitti mi?"), usage::fmt_secs(worked), usage::fmt_secs(planned))
+            }
             _ if v.focus.paused() => format!("{}: {}", t("Sonra"), task.title),
             Some(n) => format!("{}: {} · {} {}", t("Sonra"), n.title, n.minutes, t("dk")),
             None => t("Son görev").to_string(),
@@ -2015,6 +2027,10 @@ impl Renderer {
         self.text(&after, &self.fonts.center, Rect::new(x + 6.0, y + 142.0, w - 12.0, 22.0), look.muted, f);
         let (first, second) = (Rect { y: y + 172.0, h: 32.0, ..wide }, Rect { y: y + 208.0, h: 32.0, ..wide });
         match v.quitting {
+            None if v.skipping => {
+                self.pill(t("Derse devam et"), Action::SkipNo, true, first, v, hits);
+                self.pill(t("Evet, atla"), Action::SkipYes, false, second, v, hits);
+            }
             None => {
                 self.pill(t("Bitti, sıradaki"), Action::FocusNext, true, first, v, hits);
                 self.pill(t("Odağı bitir"), Action::FocusEnd, false, second, v, hits);
@@ -2664,6 +2680,7 @@ mod tests {
             ("32-sonuc", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("33-notion", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("34-notion-bagli", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("35-atla", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("30-birakma", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("27-kurallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("28-soru", Mode::Strip, Some(&track), &full, Theme::Purple, calm, None),
@@ -2733,6 +2750,7 @@ mod tests {
             planned: planned * 60,
             done: 1 - quit,
             quit,
+            skipped: 0,
             id: "x".into(),
             marks: (quit == 1).then_some([28, 6, 2]),
         };
@@ -2754,6 +2772,7 @@ mod tests {
             rest: 1200,
             done: 2,
             quits: 1,
+            skips: 0,
             sites: vec![("YouTube".into(), 2700), ("Instagram".into(), 540)],
         };
         let question = format!("Edge {}", t("listende yok, izin verilsin mi?"));
@@ -2794,7 +2813,7 @@ mod tests {
                     "9-sure" => Tab::Usage,
                     "20-pano" => Tab::Clips,
                     "21-araclar" => Tab::Tools,
-                    "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" => Tab::Focus,
+                    "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" => Tab::Focus,
                     "10-raf" | "11-raf-bos" => Tab::Shelf,
                     "12-tema" => Tab::Look,
                     _ => Tab::Home,
@@ -2836,6 +2855,7 @@ mod tests {
                 rules_open: name == "27-kurallar",
                 unlisted: &unlisted,
                 quiet_mode: name == "23-odak-plan",
+                skipping: name == "35-atla",
                 quitting: (name == "30-birakma").then_some(43),
                 report: (name == "29-rapor").then_some(&report),
                 marking: (name == "32-sonuc").then_some("Matematik soru"),
@@ -2850,7 +2870,7 @@ mod tests {
                 blocked: Some("Discord · 2"),
                 ask: (name == "28-soru").then(|| (question.as_str(), t("İzin ver"), t("Yasakla"))),
                 focus: match name {
-                    "24-odak" | "30-birakma" | "27-kurallar" | "25-cizgi-odak" | "26-serit-odak" => &studying,
+                    "24-odak" | "35-atla" | "30-birakma" | "27-kurallar" | "25-cizgi-odak" | "26-serit-odak" => &studying,
                     "23-odak-plan" => &planned,
                     _ => &no_plan,
                 },
@@ -2883,6 +2903,7 @@ mod tests {
             let told = v.notice.is_some() || v.ask.is_some();
             assert_eq!(has(Action::Answer(false)), name == "28-soru", "{name}");
             assert_eq!(has(Action::CalendarDay(155_506)), name == "31-takvim", "{name}");
+            assert_eq!(has(Action::SkipYes), name == "35-atla", "{name}");
             assert_eq!(has(Action::MarksSave), name == "32-sonuc", "{name}");
             assert_eq!(has(Action::NotionConnect), name == "33-notion", "{name}");
             assert_eq!(has(Action::ReportRow(1)), name == "29-rapor", "{name}");

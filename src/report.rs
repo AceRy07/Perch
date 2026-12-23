@@ -13,6 +13,7 @@ pub struct Line {
     pub planned: u32,
     pub done: u32,
     pub quit: u32,
+    pub skipped: u32,
     /// O dersin son kaydı; sonuç buna yazılır.
     pub id: String,
     /// Doğru, yanlış, boş; hiç yazılmadıysa yok.
@@ -28,6 +29,7 @@ pub struct Report {
     pub rest: u32,
     pub done: u32,
     pub quits: u32,
+    pub skips: u32,
     /// Ders dışında dikkat dağıtan sitelerde geçen süre.
     pub sites: Vec<(String, u32)>,
 }
@@ -52,6 +54,8 @@ impl Report {
             line.planned += r.minutes * 60;
             line.done += (r.outcome == Outcome::Done) as u32;
             line.quit += (r.outcome == Outcome::Quit) as u32;
+            line.skipped += (r.outcome == Outcome::Skip) as u32;
+            out.skips += (r.outcome == Outcome::Skip) as u32;
             if r.outcome == Outcome::Old {
                 continue;
             }
@@ -87,10 +91,14 @@ impl Report {
         let mut line = |a: &str, b: String| out += &format!("{a}: {b}\r\n");
         line(t("Toplam odak"), fmt_secs(self.worked));
         line(t("Tamamlanan görev"), self.done.to_string());
+        line(t("Atlanan görev"), self.skips.to_string());
         line(t("Erken bırakma"), self.quits.to_string());
         line(t("Mola"), fmt_secs(self.rest));
         for l in &self.lines {
             let mut time = format!("{} / {}", fmt_secs(l.worked), fmt_secs(l.planned));
+            if l.skipped > 0 {
+                time += &format!(" ({})", t("atlandı"));
+            }
             if l.quit > 0 {
                 time += &format!(" ({})", t("erken bırakıldı"));
             }

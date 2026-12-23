@@ -269,6 +269,16 @@ impl Focus {
         self.current().map_or(0.0, |i| (self.plan[i].secs() - self.left(now)).max(0.0))
     }
 
+    /// Dersin yarısından azı mı çalışıldı.
+    pub fn short(&self, now: f64) -> bool {
+        self.studying() && self.current().is_some_and(|i| self.worked(now) < self.plan[i].secs() / 2.0)
+    }
+
+    /// Süren görevde çalışılan ve planlanan saniye.
+    pub fn progress(&self, now: f64) -> (u32, u32) {
+        (self.worked(now) as u32, self.current().map_or(0, |i| self.plan[i].minutes * 60))
+    }
+
     /// Bugün derste geçen süre, süren görev dahil.
     pub fn worked_today(&self, now: f64, today: i64) -> u32 {
         let before: u32 = self.history.iter().filter(|r| r.day == today && !r.rest).map(|r| r.worked).sum();
@@ -299,6 +309,7 @@ impl Focus {
                 planned: r.minutes,
                 worked: r.worked,
                 quit: r.outcome == Outcome::Quit,
+                skipped: r.outcome == Outcome::Skip,
                 right: m.right,
                 wrong: m.wrong,
                 blank: m.blank,
@@ -330,7 +341,7 @@ impl Focus {
     pub fn next(&mut self, now: f64) -> Option<Event> {
         let from = self.current()?;
         let worked = self.worked(now);
-        self.note(now, Outcome::Done);
+        self.note(now, if self.short(now) { Outcome::Skip } else { Outcome::Done });
         let s = self.session.as_mut()?;
         s.done.push(Done { start: s.start, worked });
         match self.plan.get(from + 1) {
@@ -427,6 +438,8 @@ impl Focus {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Outcome {
     Done,
+    /// Yarısı bile çalışılmadan geçildi.
+    Skip,
     /// Plan bitmeden bırakıldı.
     Quit,
     /// Eski sürümün kaydı: nasıl bittiği bilinmiyor.
@@ -475,7 +488,11 @@ impl Record {
     }
 
     fn line(&self) -> String {
-        let how = if self.outcome == Outcome::Quit { "birakti" } else { "tamam" };
+        let how = match self.outcome {
+            Outcome::Quit => "birakti",
+            Outcome::Skip => "atladi",
+            _ => "tamam",
+        };
         format!(
             "v2\t{}\t{:.0}\t{:.0}\t{}\t{}\t{}\t{how}\t{}\n",
             self.day, self.start, self.end, self.worked, self.minutes, self.rest as u8, self.title
@@ -506,7 +523,11 @@ impl Record {
             worked: worked.parse().ok()?,
             minutes: minutes.parse().ok()?,
             rest: rest == "1",
-            outcome: if how == "birakti" { Outcome::Quit } else { Outcome::Done },
+            outcome: match how {
+                "birakti" => Outcome::Quit,
+                "atladi" => Outcome::Skip,
+                _ => Outcome::Done,
+            },
             title: title.into(),
         })
     }
@@ -610,6 +631,21 @@ mod tests {
         let old = Record::parse("155584\t1798043439\t71\t40\t0\t\tMatematik").unwrap();
         assert_eq!((old.worked, old.outcome, old.title.as_str()), (71, Outcome::Old, "Matematik"));
         assert_eq!(Record::parse("bozuk"), None);
+    }
+
+    #[test]
+    fn hurried_tasks_are_skipped_not_done() {
+        let mut f = day();
+        f.start(0.0);
+        assert!(f.short(1199.0) && !f.short(1200.0));
+        f.next(100.0);
+        assert!(!f.short(101.0), "mola her zaman geçilebilir");
+        f.next(101.0);
+        f.next(101.0 + 1200.0);
+        let how: Vec<_> = f.history.iter().map(|r| r.outcome).collect();
+        assert_eq!(how, [Outcome::Skip, Outcome::Done, Outcome::Done]);
+        assert_eq!(Record::parse(f.history[0].line().trim_end()), Some(f.history[0].clone()));
+        assert!(f.entries()[0].skipped);
     }
 
     #[test]

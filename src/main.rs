@@ -254,6 +254,7 @@ struct App {
     site: site::Site,
     /// Bırakma isteğinin anı ve "artık bırakabilirsin" denip denmediği.
     quitting: Option<(Instant, bool)>,
+    skipping: bool,
     /// Açık raporun günü.
     report_day: Option<i64>,
     calendar_open: bool,
@@ -400,6 +401,7 @@ impl App {
             rules_open: self.rules_open,
             unlisted: &unlisted,
             quiet_mode: self.quiet_mode,
+            skipping: self.skipping,
             quitting: self.quitting.map(|q| QUIT_WAIT.saturating_sub(q.0.elapsed().as_secs()) as u32),
             report: report.as_ref(),
             marking: self.marking.as_ref().map(|m| m.1.as_str()),
@@ -717,6 +719,7 @@ impl App {
 
     /// Odak sekmesinin alt sayfaları. Yazılanlar, anahtar dahil, silinir.
     fn close_pages(&mut self) {
+        self.skipping = false;
         self.rules_open = false;
         self.report_day = None;
         self.calendar_open = false;
@@ -951,6 +954,7 @@ impl App {
     }
 
     fn on_focus(&mut self, event: Option<focus::Event>) {
+        self.skipping = false;
         self.check_quitting();
         self.check_race();
         self.sync_order();
@@ -1559,7 +1563,9 @@ impl App {
                 self.on_focus(None);
                 self.open_task(0);
             }
-            Action::FocusNext => {
+            Action::SkipNo => self.skipping = false,
+            Action::FocusNext if self.focus.short(blender::now()) => self.skipping = true,
+            Action::FocusNext | Action::SkipYes => {
                 let event = self.focus.next(blender::now());
                 self.on_focus(event);
             }
@@ -2348,6 +2354,7 @@ fn main() -> Result<()> {
             rules_open: false,
             site: site::Site::load(),
             quitting: None,
+            skipping: false,
             report_day: None,
             calendar_open: false,
             notion: Default::default(),
