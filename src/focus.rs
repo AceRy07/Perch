@@ -12,6 +12,7 @@ const HISTORY_FILE: &str = "odak-gecmis.txt";
 const AWAY: f64 = 60.0;
 const SAVE_EVERY: f64 = 20.0;
 const USUAL_MINUTES: u32 = 25;
+const BREAK: f64 = 300.0;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Task {
@@ -36,12 +37,16 @@ struct Session {
     end: f64,
     /// Sayacın en son işlediği an.
     seen: f64,
+    /// Araya giren kısa molanın bitişi; görev o sırada durur.
+    pause: Option<f64>,
 }
 
 #[derive(PartialEq, Debug)]
 pub enum Event {
     /// Biten görev ve başlayan görevin sırası.
     Next(usize, usize),
+    /// Kısa mola bitti, aynı görev sürüyor.
+    Back,
     Finished,
 }
 
@@ -114,19 +119,22 @@ impl Task {
 impl Session {
     fn text(&self) -> String {
         let done: String = self.done.iter().map(|d| format!("{} {}\n", d.start, d.worked)).collect();
-        format!("{} {} {}\n{done}", self.start, self.end, self.seen)
+        format!("{} {} {} {}\n{done}", self.start, self.end, self.seen, self.pause.unwrap_or(0.0))
     }
 
     fn parse(text: &str) -> Option<Self> {
         let numbers = |l: &str| l.split(' ').map(str::parse::<f64>).collect::<Result<Vec<_>, _>>().ok();
         let mut lines = text.lines();
-        let [start, end, seen] = numbers(lines.next()?)?[..] else { return None };
+        // Eski sürüm molayı yazmazdı.
+        let first = numbers(lines.next()?)?;
+        let [start, end, seen] = *first.get(..3)? else { return None };
+        let pause = first.get(3).copied().filter(|p| *p > 0.0);
         let mut done = Vec::new();
         for l in lines {
             let [start, worked] = numbers(l)?[..] else { return None };
             done.push(Done { start, worked });
         }
-        Some(Self { done, start, end, seen })
+        Some(Self { done, start, end, seen, pause })
     }
 }
 
@@ -168,12 +176,38 @@ impl Focus {
     }
 
     pub fn left(&self, now: f64) -> f64 {
-        self.session.as_ref().map_or(0.0, |s| (s.end - now).max(0.0))
+        // Kısa molada görevin kalanı donar.
+        self.session.as_ref().map_or(0.0, |s| (s.end - s.pause.unwrap_or(now)).max(0.0))
     }
 
     /// Ders sürüyor mu; molada yasaklar kalkar.
     pub fn working(&self) -> bool {
+        self.studying() && !self.paused()
+    }
+
+    /// Şu anki görev ders mi; kısa mola bunu değiştirmez.
+    fn studying(&self) -> bool {
         self.current().is_some_and(|i| !self.plan[i].rest)
+    }
+
+    pub fn paused(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.pause.is_some())
+    }
+
+    /// Dersin ortasında kısa mola; görev sonra kaldığı yerden sürer.
+    pub fn take_break(&mut self, now: f64) {
+        if self.working()
+            && let Some(s) = &mut self.session
+        {
+            s.pause = Some(now + BREAK);
+            s.end += BREAK;
+        }
+    }
+
+    /// Ekrandaki geri sayım: kısa mola varsa onun kalanı.
+    fn shown(&self, now: f64) -> f64 {
+        let pause = self.session.as_ref().and_then(|s| s.pause);
+        pause.map_or_else(|| self.left(now), |p| (p - now).max(0.0))
     }
 
     /// Süren ders görevinin bitişi ve adı.
@@ -184,12 +218,12 @@ impl Focus {
 
     /// Kalanın bütüne oranı.
     pub fn share(&self, now: f64) -> f32 {
-        let total = self.current().map_or(1.0, |i| self.plan[i].secs());
-        (self.left(now) / total).clamp(0.0, 1.0) as f32
+        let total = if self.paused() { BREAK } else { self.current().map_or(1.0, |i| self.plan[i].secs()) };
+        (self.shown(now) / total).clamp(0.0, 1.0) as f32
     }
 
     pub fn clock(&self, now: f64) -> String {
-        let s = self.left(now).ceil() as u32;
+        let s = self.shown(now).ceil() as u32;
         if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
     }
 
@@ -221,7 +255,7 @@ impl Focus {
         if self.session.is_none()
             && let Some(t) = self.plan.first()
         {
-            self.session = Some(Session { done: Vec::new(), start: now, end: now + t.secs(), seen: now });
+            self.session = Some(Session { done: Vec::new(), start: now, end: now + t.secs(), seen: now, pause: None });
         }
     }
 
@@ -233,7 +267,7 @@ impl Focus {
     /// Bugün derste geçen süre, süren görev dahil.
     pub fn worked_today(&self, now: f64, today: i64) -> u32 {
         let before: u32 = self.history.iter().filter(|r| r.day == today && !r.rest).map(|r| r.worked).sum();
-        before + if self.working() { self.worked(now) as u32 } else { 0 }
+        before + if self.studying() { self.worked(now) as u32 } else { 0 }
     }
 
     /// Süren görevi geçmişe ekler.
@@ -250,14 +284,8 @@ impl Focus {
             outcome,
             title: task.title.replace('\t', " "),
         };
-        if !cfg!(test) {
-            use std::io::Write;
-            let file = std::fs::OpenOptions::new().create(true).append(true).open(data_file(HISTORY_FILE));
-            if let Ok(mut f) = file {
-                let _ = f.write_all(record.line().as_bytes());
-            }
-        }
         self.history.push(record);
+        write_last(&self.history);
     }
 
     /// Şu anki görevi bitirir ve sıradakine geçer.
@@ -269,7 +297,7 @@ impl Focus {
         s.done.push(Done { start: s.start, worked });
         match self.plan.get(from + 1) {
             Some(t) => {
-                (s.start, s.end) = (now, now + t.secs());
+                (s.start, s.end, s.pause) = (now, now + t.secs(), None);
                 Some(Event::Next(from, from + 1))
             }
             None => {
@@ -293,8 +321,25 @@ impl Focus {
         // Saat geri alındıysa da kalan süre değişmesin.
         if !(-AWAY..=AWAY).contains(&gap) {
             s.end += gap;
+            s.pause = s.pause.map(|p| p + gap);
         }
         s.seen = now;
+        if s.pause.is_some_and(|p| now >= p) {
+            s.pause = None;
+            self.history.push(Record {
+                day: crate::usage::today(),
+                start: now - BREAK,
+                end: now,
+                worked: BREAK as u32,
+                minutes: BREAK as u32 / 60,
+                rest: true,
+                outcome: Outcome::Done,
+                title: crate::lang::t("Kısa mola").into(),
+            });
+            write_last(&self.history);
+            self.save_session();
+            return Some(Event::Back);
+        }
         let over = now >= s.end;
         let event = if over { self.next(now) } else { None };
         if event.is_some() || (now - self.saved).abs() >= SAVE_EVERY {
@@ -403,6 +448,18 @@ impl Record {
     }
 }
 
+/// Geçmişe son ekleneni dosyaya da ekler.
+fn write_last(history: &[Record]) {
+    use std::io::Write;
+    if cfg!(test) {
+        return;
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(data_file(HISTORY_FILE));
+    if let (Ok(mut f), Some(r)) = (file, history.last()) {
+        let _ = f.write_all(r.line().as_bytes());
+    }
+}
+
 #[cfg(test)]
 impl Focus {
     pub fn sample(tasks: &[&str], running: Option<(usize, f64, f64)>) -> Self {
@@ -411,7 +468,7 @@ impl Focus {
             let end = now + left;
             let start = end - plan[at].secs();
             let done = (0..at).map(|i| Done { start: start - 3000.0 * (at - i) as f64, worked: 60.0 }).collect();
-            Session { done, start, end, seen: now }
+            Session { done, start, end, seen: now, pause: None }
         });
         Self { plan, session, saved: now_far(), history: Vec::new() }
     }
@@ -489,6 +546,22 @@ mod tests {
         let old = Record::parse("155584\t1798043439\t71\t40\t0\t\tMatematik").unwrap();
         assert_eq!((old.worked, old.outcome, old.title.as_str()), (71, Outcome::Old, "Matematik"));
         assert_eq!(Record::parse("bozuk"), None);
+    }
+
+    #[test]
+    fn short_break_freezes_the_task() {
+        let mut f = day();
+        f.start(0.0);
+        f.session.as_mut().unwrap().seen = 600.0;
+        f.take_break(600.0);
+        assert!(!f.working() && f.paused());
+        assert_eq!((f.left(700.0), f.clock(700.0).as_str(), f.share(750.0)), (1800.0, "3:20", 0.5));
+        assert_eq!(f.worked_today(800.0, crate::usage::today()), 600, "molada süre artmaz");
+        f.session = Session::parse(&f.session.as_ref().unwrap().text());
+        f.session.as_mut().unwrap().seen = 899.0;
+        assert_eq!(f.tick(900.0), Some(Event::Back));
+        assert!(f.working() && f.history.last().unwrap().rest);
+        assert_eq!(f.left(900.0), 1800.0);
     }
 
     #[test]

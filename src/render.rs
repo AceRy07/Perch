@@ -9,7 +9,7 @@ use crate::focus::Focus;
 use crate::lang::{self, english, percent, t};
 use crate::logic::*;
 use crate::plan::{Timer, Todo};
-use crate::report::Report;
+use crate::report::{Calendar, Race, Report, WEEKS, month_name};
 use crate::rules::{Rules, Verdict, exe_of};
 use crate::search::{Item, Kind, Results};
 use crate::shelf;
@@ -90,6 +90,8 @@ pub enum Action {
     FocusNext,
     ReportPage,
     ReportCopy,
+    CalendarPage,
+    CalendarDay(i64),
     /// Önceki (-1) veya sonraki (1) gün.
     ReportDay(i8),
     /// O görevin linkini açar.
@@ -239,8 +241,11 @@ pub struct View<'a> {
     /// Bırakmak için kalan bekleme; 0 ise onay beklenir.
     pub quitting: Option<u32>,
     pub report: Option<&'a Report>,
-    /// "DGS 1 sa 20 dk · YouTube 45 dk"
-    pub day_line: &'a str,
+    pub calendar: Option<&'a Calendar>,
+    pub race: Option<Race>,
+    pub worked_today: u32,
+    /// Bugün ders dışında en çok vakit alan site.
+    pub top_site: Option<(&'a str, u32)>,
     /// Odak sırasında kapatılan son program ve kaç kez kapatıldığı.
     pub blocked: Option<&'a str>,
     /// Şeritte cevap bekleyen soru ve iki düğmesi.
@@ -1484,6 +1489,98 @@ impl Renderer {
         }
     }
 
+    /// Bugünün özeti: ne kadar ders, ne kadar ders dışı. Tıklayınca rapor açılır.
+    fn today(&self, x: f32, y: f32, w: f32, v: &View, hits: &mut Vec<Hit>) {
+        let (look, f) = (self.look.get(), v.fade);
+        let card = Rect::new(x, y, w, 42.0);
+        let on = v.hover == Some(Action::ReportPage);
+        self.fill(card, 12.0, if on { look.rail } else { look.faint }, f);
+        let mut cells = vec![(t("Bugün çalıştın").to_string(), v.worked_today, self.accent(v, 0.55))];
+        if let Some((site, secs)) = v.top_site {
+            cells.push((format!("{} {site}", t("Ders dışı")), secs, look.text));
+        }
+        let cell = (w - 28.0) / cells.len() as f32;
+        for (i, (label, secs, color)) in cells.iter().enumerate() {
+            let r = Rect::new(x + 14.0 + i as f32 * cell, y + 4.0, cell - 6.0, 17.0);
+            self.text(label, &self.fonts.tiny, r, look.muted, f);
+            let r = Rect { y: y + 19.0, h: 20.0, ..r };
+            self.text(&usage::fmt_secs(*secs), &self.fonts.header, r, *color, f);
+        }
+        self.text(FORWARD, &self.fonts.icon_small, Rect::new(x + w - 22.0, y, 16.0, 42.0), look.muted, f);
+        hits.push(Hit { area: card, track: card, action: Action::ReportPage });
+    }
+
+    fn calendar(&self, c: &Calendar, v: &View, hits: &mut Vec<Hit>) {
+        const STEP: f32 = 26.0;
+        const CELL: f32 = 21.0;
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Çalışma takvimi"), &self.fonts.header, Rect::new(x, y, 300.0, 26.0), look.muted, f);
+        self.pill(t("Geri"), Action::CalendarPage, false, Rect::new(x + w - 70.0, y, 70.0, 26.0), v, hits);
+        let shade = |level: usize| {
+            let mut a = self.accent(v, 0.55);
+            a[3] = [0.0, 0.28, 0.50, 0.74, 1.0][level];
+            if level == 0 { look.faint } else { a }
+        };
+        let (left, top) = (x + 40.0, y + 54.0);
+        for (row, day) in [(0, 0), (2, 2), (4, 4), (6, 6)] {
+            let r = Rect::new(x, top + row as f32 * STEP, 36.0, CELL);
+            self.text(usage::day_name(day), &self.fonts.tiny, r, look.muted, f);
+        }
+        let first = c.first();
+        let mut month = 0;
+        for week in 0..WEEKS {
+            let cx = left + week as f32 * STEP;
+            let m = usage::date(first + week * 7).1;
+            // Son iki sütunda ad sığmaz.
+            if m != month && week < WEEKS - 1 {
+                self.text(month_name(m), &self.fonts.tiny, Rect::new(cx, y + 34.0, 40.0, 16.0), look.muted, f);
+            }
+            month = m;
+            for d in 0..7 {
+                let day = first + week * 7 + d;
+                if day > c.today {
+                    break;
+                }
+                let area = Rect::new(cx, top + d as f32 * STEP, CELL, CELL);
+                let action = Action::CalendarDay(day);
+                self.fill(area, 5.0, shade(c.level(day)), f);
+                if day == c.today || v.hover == Some(action) {
+                    self.set(look.text, f);
+                    unsafe { self.canvas().DrawRoundedRectangle(&rounded(area, 5.0), &self.brush, 1.2, None) };
+                }
+                hits.push(Hit { area, track: area, action });
+            }
+        }
+        let low = top + 7.0 * STEP + 6.0;
+        let info = match v.hover {
+            Some(Action::CalendarDay(day)) => {
+                let name = Report { day, ..Default::default() }.day_text();
+                format!("{name} · {}", usage::fmt_secs(c.on(day)))
+            }
+            _ => t("Bir güne tıkla, raporu açılsın.").to_string(),
+        };
+        self.text(&info, &self.fonts.small, Rect::new(left, low, 420.0, 20.0), look.muted, f);
+        let right = left + WEEKS as f32 * STEP - 5.0;
+        self.text(t("Az"), &self.fonts.small_right, Rect::new(right - 186.0, low, 40.0, 20.0), look.muted, f);
+        for i in 0..5 {
+            self.fill(Rect::new(right - 138.0 + i as f32 * 19.0, low + 3.0, 14.0, 14.0), 4.0, shade(i), f);
+        }
+        self.text(t("Çok"), &self.fonts.small, Rect::new(right - 38.0, low, 40.0, 20.0), look.muted, f);
+        let days = |n: u32| format!("{n} {}", t("gün"));
+        let facts = [
+            (t("Bu hafta"), usage::fmt_secs(c.week())),
+            (t("Şu anki seri"), days(c.streak())),
+            (t("En uzun seri"), days(c.best())),
+            (t("Toplam"), usage::fmt_secs(c.total())),
+        ];
+        for (i, (name, value)) in facts.into_iter().enumerate() {
+            let r = Rect::new(x + i as f32 * 185.0, low + 34.0, 185.0, 24.0);
+            self.text(&value, &self.fonts.now, r, look.text, f);
+            self.text(name, &self.fonts.center, Rect { y: r.y + 23.0, h: 20.0, ..r }, look.muted, f);
+        }
+    }
+
     fn report(&self, r: &Report, v: &View, hits: &mut Vec<Hit>) {
         let (y, f) = (v.shape.y + 14.0, v.fade);
         let look = self.look.get();
@@ -1492,7 +1589,8 @@ impl Renderer {
         // Dersler
         let (x, w) = (30.0, 420.0);
         self.fill(Rect::new(466.0, y, 1.0, tall), 0.0, look.faint, f);
-        self.text(t("Rapor"), &self.fonts.header, Rect::new(x, y, 120.0, 26.0), look.muted, f);
+        self.text(t("Rapor"), &self.fonts.header, Rect::new(x, y, 80.0, 26.0), look.muted, f);
+        self.pill(t("Takvim"), Action::CalendarPage, false, Rect::new(x + 84.0, y, 84.0, 26.0), v, hits);
         self.text(&r.day_text(), &self.fonts.center, Rect::new(x + w - 166.0, y, 136.0, 26.0), look.text, f);
         for (glyph, step, at) in [(BACKWARD, -1, w - 194.0), (FORWARD, 1, w - 28.0)] {
             if step > 0 && r.day >= v.today {
@@ -1545,6 +1643,20 @@ impl Renderer {
             let line = Rect::new(x + 20.0, y + 88.0 + i as f32 * 26.0, w - 40.0, 24.0);
             self.text(name, &self.fonts.small, line, look.muted, f);
             self.text(value, &self.fonts.small_right, line, look.text, f);
+        }
+        // Yarış yalnızca bugünün raporunda ve yer varsa.
+        if let Some(race) = v.race.filter(|_| r.day == v.today && facts.len() <= 4) {
+            let most = race.then.max(race.now).max(1) as f32;
+            let past = if race.average { t("Ortalama") } else { t("Dün") };
+            for (i, (name, secs, mine)) in [(past, race.then, false), (t("Bugün"), race.now, true)].into_iter().enumerate() {
+                let line = Rect::new(x + 20.0, y + 202.0 + i as f32 * 24.0, w - 40.0, 22.0);
+                self.text(name, &self.fonts.small, line, look.muted, f);
+                let rail = Rect::new(line.x + 62.0, line.y + 7.0, 114.0, 8.0);
+                self.fill(rail, 4.0, look.faint, f);
+                let c = if mine { self.accent(v, 0.55) } else { look.muted };
+                self.fill(Rect { w: (rail.w * secs as f32 / most).max(8.0), ..rail }, 4.0, c, f);
+                self.text(&usage::fmt_secs(secs), &self.fonts.small_right, line, look.text, f);
+            }
         }
         let wide = Rect::new(x + 20.0, y + 262.0, w - 40.0, 32.0);
         self.pill(t("Raporu kopyala"), Action::ReportCopy, true, wide, v, hits);
@@ -1617,6 +1729,9 @@ impl Renderer {
     fn focus(&self, v: &View, hits: &mut Vec<Hit>) {
         if v.rules_open {
             return self.rules(v, hits);
+        }
+        if let Some(calendar) = v.calendar {
+            return self.calendar(calendar, v, hits);
         }
         if let Some(report) = v.report {
             return self.report(report, v, hits);
@@ -1736,30 +1851,34 @@ impl Renderer {
                 false => (t("Yalnızca odak modu"), false),
             };
             self.pill(label, Action::QuietMode, on, Rect { y: y + 196.0, ..wide }, v, hits);
+            let r = Rect::new(x, y + 232.0, w, 20.0);
             if on {
-                let r = Rect::new(x, y + 232.0, w, 20.0);
                 self.text(t("Bildirimler susuyor"), &self.fonts.center, r, self.accent(v, 0.55), f);
+            } else if let Some(race) = v.race {
+                self.text(&race.text(), &self.fonts.center, r, look.muted, f);
             }
             let low = Rect { y: y + 258.0, h: 30.0, ..wide };
             self.pill(t("İzinli ve yasaklı"), Action::RulesPage, false, low, v, hits);
-            self.pill(v.day_line, Action::ReportPage, false, Rect { y: y + 298.0, ..low }, v, hits);
+            self.today(x + 20.0, y + 296.0, w - 40.0, v, hits);
             return;
         };
         let task = &v.focus.plan[i];
         let count = format!("{} / {}", i + 1, v.focus.plan.len());
         self.text(&count, &self.fonts.center, Rect::new(x, y + 6.0, w, 22.0), look.muted, f);
-        self.text(&task.title, &self.fonts.now, Rect::new(x + 6.0, y + 30.0, w - 12.0, 26.0), look.text, f);
+        let title = if v.focus.paused() { t("Kısa mola") } else { &task.title };
+        self.text(title, &self.fonts.now, Rect::new(x + 6.0, y + 30.0, w - 12.0, 26.0), look.text, f);
         self.text(&v.focus.clock(v.now), &self.fonts.huge, Rect::new(x, y + 62.0, w, 56.0), look.text, f);
         let rail = Rect::new(x + 20.0, y + 128.0, w - 40.0, 6.0);
         self.fill(rail, 3.0, look.faint, f);
         let done = Rect { w: (rail.w * (1.0 - v.focus.share(v.now))).max(6.0), ..rail };
         self.fill(done, 3.0, self.accent(v, 0.55), f);
         let after = match v.focus.plan.get(i + 1) {
+            _ if v.focus.paused() => format!("{}: {}", t("Sonra"), task.title),
             Some(n) => format!("{}: {} · {} {}", t("Sonra"), n.title, n.minutes, t("dk")),
             None => t("Son görev").to_string(),
         };
         self.text(&after, &self.fonts.center, Rect::new(x + 6.0, y + 142.0, w - 12.0, 22.0), look.muted, f);
-        let (first, second) = (Rect { y: y + 176.0, ..wide }, Rect { y: y + 216.0, ..wide });
+        let (first, second) = (Rect { y: y + 172.0, h: 32.0, ..wide }, Rect { y: y + 208.0, h: 32.0, ..wide });
         match v.quitting {
             None => {
                 self.pill(t("Bitti, sıradaki"), Action::FocusNext, true, first, v, hits);
@@ -1776,7 +1895,7 @@ impl Renderer {
             }
         }
         let half = (wide.w - 8.0) / 2.0;
-        let low = Rect { y: y + 256.0, h: 30.0, ..wide };
+        let low = Rect { y: y + 244.0, h: 28.0, ..wide };
         if task.link.is_empty() {
             self.pill(t("İzinli ve yasaklı"), Action::RulesPage, false, low, v, hits);
         } else {
@@ -1784,11 +1903,18 @@ impl Renderer {
             let r = Rect { x: low.x + half + 8.0, w: half, ..low };
             self.pill(t("İzinli ve yasaklı"), Action::RulesPage, false, r, v, hits);
         }
-        let news = if task.rest { Some(t("Mola: her şey serbest")) } else { v.blocked };
+        // Kapatılan program ile yarışın durumu sırayla görünür.
+        let race = v.race.map(|r| r.text());
+        let turn = v.now as u64 / 6 % 2 == 0;
+        let news = match (v.focus.working(), v.blocked, race.as_deref()) {
+            (false, ..) => Some(t("Mola: her şey serbest")),
+            (_, Some(b), Some(r)) => Some(if turn { b } else { r }),
+            (_, b, r) => b.or(r),
+        };
         if let Some(text) = news {
-            self.text(text, &self.fonts.center, Rect::new(x, y + 288.0, w, 20.0), look.muted, f);
+            self.text(text, &self.fonts.center, Rect::new(x, y + 274.0, w, 20.0), look.muted, f);
         }
-        self.pill(v.day_line, Action::ReportPage, false, Rect { y: y + 310.0, h: 28.0, ..wide }, v, hits);
+        self.today(x + 20.0, y + 296.0, w - 40.0, v, hits);
     }
 
     fn shelf(&self, v: &View, hits: &mut Vec<Hit>) {
@@ -2391,6 +2517,7 @@ mod tests {
             ("23-odak-plan", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("24-odak", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("29-rapor", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("31-takvim", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("30-birakma", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("27-kurallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("28-soru", Mode::Strip, Some(&track), &full, Theme::Purple, calm, None),
@@ -2461,6 +2588,13 @@ mod tests {
             done: 1 - quit,
             quit,
         };
+        let mut calendar = Calendar { today: 155_506, ..Default::default() };
+        for i in 0..150i64 {
+            let n = (i * i * 7 + i * 13) % 11;
+            if n > 3 {
+                calendar.days.insert(155_506 - i, (n as u32 - 3) * 1100);
+            }
+        }
         let report = Report {
             day: 155_506,
             lines: vec![line("Matematik videosu", 40, 40, 0), line("Matematik soru", 31, 40, 1), line("Paragraf", 45, 45, 0)],
@@ -2508,7 +2642,7 @@ mod tests {
                     "9-sure" => Tab::Usage,
                     "20-pano" => Tab::Clips,
                     "21-araclar" => Tab::Tools,
-                    "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" => Tab::Focus,
+                    "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" => Tab::Focus,
                     "10-raf" | "11-raf-bos" => Tab::Shelf,
                     "12-tema" => Tab::Look,
                     _ => Tab::Home,
@@ -2552,7 +2686,10 @@ mod tests {
                 quiet_mode: name == "23-odak-plan",
                 quitting: (name == "30-birakma").then_some(43),
                 report: (name == "29-rapor").then_some(&report),
-                day_line: "DGS 1 sa 20 dk · YouTube 45 dk",
+                calendar: (name == "31-takvim").then_some(&calendar),
+                race: Some(Race { average: false, then: 2400, now: 1680 }),
+                worked_today: 1680,
+                top_site: Some(("YouTube", 2700)),
                 blocked: Some("Discord · 2"),
                 ask: (name == "28-soru").then(|| (question.as_str(), t("İzin ver"), t("Yasakla"))),
                 focus: match name {
@@ -2587,6 +2724,7 @@ mod tests {
             let has = |a: Action| hits.iter().any(|h| h.action == a);
             let told = v.notice.is_some() || v.ask.is_some();
             assert_eq!(has(Action::Answer(false)), name == "28-soru", "{name}");
+            assert_eq!(has(Action::CalendarDay(155_506)), name == "31-takvim", "{name}");
             assert_eq!(has(Action::ReportCopy), name == "29-rapor", "{name}");
             assert_eq!((has(Action::FocusStay), has(Action::FocusQuit)), (name == "30-birakma", false), "{name}");
             assert_eq!(has(Action::Extension), name == "27-kurallar", "{name}");

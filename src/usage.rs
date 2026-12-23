@@ -137,6 +137,7 @@ pub fn fmt_secs(s: u32) -> String {
     match (s / 3600, s / 60 % 60) {
         (0, 0) => format!("{s} {}", t("sn")),
         (0, m) => format!("{m} {}", t("dk")),
+        (h, 0) => format!("{h} {}", t("sa")),
         (h, m) => format!("{h} {} {m} {}", t("sa"), t("dk")),
     }
 }

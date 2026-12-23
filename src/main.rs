@@ -2,6 +2,7 @@
 //! tıklayınca panel olur.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod attention;
 mod battery;
 mod blender;
 mod capture;
@@ -42,7 +43,7 @@ use capture::{Got, Want};
 use clip::{Clips, Data, Raw};
 use enforce::Order;
 use focus::Focus;
-use report::Report;
+use report::{Calendar, Race, Report};
 use rules::{Rules, Verdict};
 use plan::{Timer, Todos};
 use std::cell::RefCell;
@@ -123,6 +124,8 @@ const MENU_AUTOSTART: usize = 2;
 enum Ask {
     Unknown { path: String, name: String },
     Stuck { exe: String, name: String },
+    /// Beş dakikada bu kadar program değiştirildi.
+    Distracted(usize),
 }
 
 impl Ask {
@@ -130,6 +133,8 @@ impl Ask {
         match self {
             Ask::Unknown { name, .. } => format!("{name} {}", lang::t("listende yok, izin verilsin mi?")),
             Ask::Stuck { name, .. } => format!("{name} {}", lang::t("kapanmıyor. Zorla kapatılsın mı?")),
+            Ask::Distracted(n) if lang::english() => format!("You switched apps {n} times in 5 minutes. Need a break?"),
+            Ask::Distracted(n) => format!("5 dakikada {n} kez program değiştirdin, mola mı lazım?"),
         }
     }
 
@@ -137,6 +142,7 @@ impl Ask {
         match self {
             Ask::Unknown { .. } => (lang::t("İzin ver"), lang::t("Yasakla")),
             Ask::Stuck { .. } => (lang::t("Zorla kapat"), lang::t("Bırak")),
+            Ask::Distracted(_) => (lang::t("Mola ver"), lang::t("Devam et")),
         }
     }
 }
@@ -240,6 +246,10 @@ struct App {
     quitting: Option<(Instant, bool)>,
     /// Açık raporun günü.
     report_day: Option<i64>,
+    calendar_open: bool,
+    attention: attention::Attention,
+    /// Yarışta geride miydi; öne geçince bir kez kutlanır.
+    behind: bool,
     quiet_mode: bool,
     order: Order,
     order_tx: Sender<Order>,
@@ -310,7 +320,12 @@ impl App {
         let pos = self.seek_preview.or(self.track.as_ref().map(|t| t.position_at(now()))).unwrap_or(0.0);
         let usage = self.usage.lock().unwrap();
         let report = self.report_day.map(|day| Report::new(&self.focus.history, usage.sites(day), day));
-        let day_line = if self.tab == Tab::Focus { self.day_line(&usage) } else { String::new() };
+        let (now, today) = (blender::now(), usage::today());
+        let focus = self.tab == Tab::Focus;
+        let worked_today = if focus { self.focus.worked_today(now, today) } else { 0 };
+        let race = if focus { Race::new(&self.focus.history, worked_today, now, today) } else { None };
+        let sites = if focus { usage.sites(today) } else { Vec::new() };
+        let calendar = self.calendar_open.then(|| Calendar::new(&self.focus.history, worked_today, today));
         let unlisted = if self.rules_open { self.unlisted() } else { Vec::new() };
         let shown = self.asks.first().filter(|a| a.1.is_some());
         let ask = shown.map(|a| (a.0.text(), a.0.buttons()));
@@ -368,7 +383,10 @@ impl App {
             quiet_mode: self.quiet_mode,
             quitting: self.quitting.map(|q| QUIT_WAIT.saturating_sub(q.0.elapsed().as_secs()) as u32),
             report: report.as_ref(),
-            day_line: &day_line,
+            calendar: calendar.as_ref(),
+            race,
+            worked_today,
+            top_site: sites.first().filter(|s| s.1 >= 60).map(|s| (s.0.as_str(), s.1)),
             blocked: blocked.as_deref(),
             ask: ask.as_ref().map(|(text, (yes, no))| (text.as_str(), *yes, *no)),
             clock: plan::second_of_day(),
@@ -476,6 +494,7 @@ impl App {
             self.leave_search();
             self.rules_open = false;
             self.report_day = None;
+            self.calendar_open = false;
             self.tab = Tab::Home;
         }
         self.carry = None;
@@ -507,6 +526,7 @@ impl App {
         self.leave_search();
         self.rules_open = false;
         self.report_day = None;
+        self.calendar_open = false;
         self.tab = tab;
         self.scroll = 0;
         self.hover = None;
@@ -674,15 +694,34 @@ impl App {
         Report::new(&self.focus.history, self.usage.lock().unwrap().sites(day), day)
     }
 
-    /// Bugünün özeti: ders ve ders dışında en çok vakit alan site.
-    fn day_line(&self, usage: &usage::Log) -> String {
-        let today = usage::today();
-        let name = if self.rules.name.is_empty() { lang::t("Odak") } else { &self.rules.name };
-        let mut out = format!("{name} {}", usage::fmt_secs(self.focus.worked_today(blender::now(), today)));
-        if let Some((site, secs)) = usage.sites(today).first().filter(|s| s.1 >= 60) {
-            out += &format!(" · {site} {}", usage::fmt_secs(*secs));
+    /// Ders sırasında geriden gelip öne geçince haber verir.
+    fn check_race(&mut self) {
+        let (now, today) = (blender::now(), usage::today());
+        if !self.focus.working() {
+            return;
         }
-        out
+        let worked = self.focus.worked_today(now, today);
+        let Some(race) = Race::new(&self.focus.history, worked, now, today) else { return };
+        match race.ahead() {
+            Some(false) => self.behind = true,
+            Some(true) if std::mem::take(&mut self.behind) => {
+                let text = if race.average { lang::t("Ortalamanı geçtin!") } else { lang::t("Dünü geçtin!") };
+                self.tell(text.into());
+            }
+            _ => {}
+        }
+    }
+
+    /// Öne başka bir program geldi.
+    fn on_switch(&mut self) {
+        if !self.focus.working() {
+            return self.attention.reset();
+        }
+        let Some((_, path)) = usage::front_window() else { return };
+        if let Some(n) = self.attention.seen(&rules::exe_of(&path), blender::now()) {
+            self.asks.push((Ask::Distracted(n), None));
+            self.show_ask();
+        }
     }
 
     /// Bekleme bitince haber verir; onay uzun süre gelmezse istek düşer.
@@ -792,7 +831,11 @@ impl App {
                 self.rules.set(&path, if yes { Verdict::Allow } else { Verdict::Block });
             }
             (Ask::Stuck { exe, .. }, true) => self.rules.force(&exe),
-            (Ask::Stuck { .. }, false) => {}
+            (Ask::Distracted(_), true) => {
+                self.focus.take_break(blender::now());
+                self.focus.save_session();
+            }
+            (Ask::Stuck { .. } | Ask::Distracted(_), false) => {}
         }
         self.sync_order();
         self.show_ask();
@@ -800,6 +843,7 @@ impl App {
 
     fn on_focus(&mut self, event: Option<focus::Event>) {
         self.check_quitting();
+        self.check_race();
         self.sync_order();
         self.focus.save_session();
         if self.editing.is_some_and(|i| !self.focus.free(i)) {
@@ -812,6 +856,7 @@ impl App {
                 self.open_task(to);
                 self.tell(text);
             }
+            Some(focus::Event::Back) => self.tell(lang::t("Mola bitti, derse dön").into()),
             Some(focus::Event::Finished) => {
                 let worked = usage::fmt_secs(self.focus.worked_today(blender::now(), usage::today()));
                 self.tell(format!("{} · {}: {worked}", lang::t("Plan bitti"), lang::t("Çalıştığın süre")));
@@ -849,6 +894,7 @@ impl App {
             self.on_focus(Some(event));
         }
         self.check_quitting();
+        self.check_race();
         self.sync_order();
         if let Some(total) = self.timer.finished(now) {
             unsafe {
@@ -1416,6 +1462,14 @@ impl App {
                     return;
                 }
             }
+            Action::CalendarPage => {
+                self.calendar_open = !self.calendar_open;
+                self.scroll = 0;
+            }
+            Action::CalendarDay(day) => {
+                self.calendar_open = false;
+                self.report_day = Some(day);
+            }
             Action::ReportDay(step) => {
                 self.report_day = self.report_day.map(|d| (d + step as i64).min(usage::today()));
                 self.scroll = 0;
@@ -1930,6 +1984,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }),
         WM_FOREGROUND => with_app(|a| {
+            a.on_switch();
             a.check_fullscreen();
             unsafe {
                 let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
@@ -2108,6 +2163,9 @@ fn main() -> Result<()> {
             site: site::Site::load(),
             quitting: None,
             report_day: None,
+            calendar_open: false,
+            attention: Default::default(),
+            behind: false,
             quiet_mode: settings::data_file(QUIET_FILE).exists(),
             order: Order::default(),
             order_tx,
