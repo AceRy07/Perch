@@ -18,6 +18,8 @@ pub enum Kind {
 }
 
 impl Kind {
+    const ALL: [Kind; 3] = [Kind::House, Kind::Tree, Kind::Flowers];
+
     fn of(title: &str) -> Self {
         match crate::notion::subject(title) {
             "Matematik" | "Geometri" | "Math" => Kind::House,
@@ -86,7 +88,10 @@ impl Island {
             }
             last = Some(kind);
         }
-        let growing = last.map(|k| (k, STEP - left[k as usize]));
+        // Süren ders varsa onun, yoksa bitmeye en yakın olanın kalanı yazılır.
+        let half = |k: &Kind| left[*k as usize] >= 60;
+        let near = Kind::ALL.into_iter().filter(half).max_by_key(|k| left[*k as usize]);
+        let growing = live.and(last).or(near).or(last).map(|k| (k, STEP - left[k as usize]));
         let mut items: Vec<Item> = Vec::new();
         for (i, kind) in done.iter().enumerate() {
             match items.get_mut(i % SLOTS).filter(|_| i >= SLOTS) {
@@ -94,8 +99,10 @@ impl Island {
                 None => items.push(Item { kind: *kind, level: 1, grown: 1.0 }),
             }
         }
-        if let Some((kind, wait)) = growing.filter(|g| items.len() < SLOTS && g.1 < STEP) {
-            items.push(Item { kind, level: 1, grown: 1.0 - wait as f32 / STEP as f32 });
+        for kind in Kind::ALL.into_iter().filter(half) {
+            if items.len() < SLOTS {
+                items.push(Item { kind, level: 1, grown: left[kind as usize] as f32 / STEP as f32 });
+            }
         }
         let weather = match records.last().map(|r| r.outcome) {
             _ if live.is_some() => Weather::Clear,
@@ -128,7 +135,7 @@ impl Island {
             0 => None,
             n => Some(format!("{n} {}", k.name())),
         };
-        [Kind::House, Kind::Tree, Kind::Flowers].into_iter().filter_map(part).collect::<Vec<_>>().join(", ")
+        Kind::ALL.into_iter().filter_map(part).collect::<Vec<_>>().join(", ")
     }
 
     pub fn next_text(&self) -> String {
@@ -182,12 +189,14 @@ mod tests {
         ];
         let i = Island::new(&all, None);
         let kinds: Vec<_> = i.items.iter().map(|x| (x.kind, x.grown)).collect();
-        assert_eq!(kinds, [(Kind::House, 1.0), (Kind::House, 1.0), (Kind::Tree, 1.0), (Kind::Tree, 0.25)]);
+        assert_eq!(kinds, [(Kind::House, 1.0), (Kind::House, 1.0), (Kind::Tree, 1.0), (Kind::House, 0.5), (Kind::Tree, 0.25)]);
         assert_eq!((i.total, i.has(0), i.has(1)), (75 * 60, true, false));
         assert_eq!(i.count_text(), "2 ev, 1 ağaç");
-        assert_eq!(i.next_text(), "Sıradaki ağaç: 15 dk  ·  Deniz feneri: 3 sa 45 dk");
+        assert_eq!(i.next_text(), "Sıradaki ev: 10 dk  ·  Deniz feneri: 3 sa 45 dk");
         // Süren ders anında eklenir.
-        assert_eq!(Island::new(&all, Some(("Matematik", 600))).items.len(), 4);
+        let live = Island::new(&all, Some(("Türkçe", 600)));
+        assert_eq!((live.items.len(), live.items[4].grown), (5, 0.75));
+        assert!(live.next_text().starts_with("Sıradaki ağaç: 5 dk"));
         assert!(Island::new(&[], None).items.is_empty());
     }
 
