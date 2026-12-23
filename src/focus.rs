@@ -50,6 +50,7 @@ pub struct Focus {
     pub plan: Vec<Task>,
     session: Option<Session>,
     saved: f64,
+    pub history: Vec<Record>,
 }
 
 /// Yazılan satırdan görev: "Matematik videosu 40 https://…"
@@ -135,7 +136,8 @@ impl Focus {
         let plan: Vec<Task> = read(PLAN_FILE).lines().filter_map(Task::parse).collect();
         // Plan elle değiştirildiyse artık olmayan bir görevde kalınmasın.
         let session = Session::parse(&read(SESSION_FILE)).filter(|s| s.done.len() < plan.len());
-        Self { plan, session, saved: 0.0 }
+        let history = read(HISTORY_FILE).lines().filter_map(Record::parse).collect();
+        Self { plan, session, saved: 0.0, history }
     }
 
     pub fn save_plan(&self) {
@@ -223,14 +225,48 @@ impl Focus {
         }
     }
 
+    /// Süren görevde şu ana kadar çalışılan saniye.
+    fn worked(&self, now: f64) -> f64 {
+        self.current().map_or(0.0, |i| (self.plan[i].secs() - self.left(now)).max(0.0))
+    }
+
+    /// Bugün derste geçen süre, süren görev dahil.
+    pub fn worked_today(&self, now: f64, today: i64) -> u32 {
+        let before: u32 = self.history.iter().filter(|r| r.day == today && !r.rest).map(|r| r.worked).sum();
+        before + if self.working() { self.worked(now) as u32 } else { 0 }
+    }
+
+    /// Süren görevi geçmişe ekler.
+    fn note(&mut self, now: f64, outcome: Outcome) {
+        let (Some(i), Some(s)) = (self.current(), &self.session) else { return };
+        let task = &self.plan[i];
+        let record = Record {
+            day: crate::usage::today(),
+            start: s.start,
+            end: now,
+            worked: self.worked(now).round() as u32,
+            minutes: task.minutes,
+            rest: task.rest,
+            outcome,
+            title: task.title.replace('\t', " "),
+        };
+        if !cfg!(test) {
+            use std::io::Write;
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(data_file(HISTORY_FILE));
+            if let Ok(mut f) = file {
+                let _ = f.write_all(record.line().as_bytes());
+            }
+        }
+        self.history.push(record);
+    }
+
     /// Şu anki görevi bitirir ve sıradakine geçer.
     pub fn next(&mut self, now: f64) -> Option<Event> {
         let from = self.current()?;
-        let task = &self.plan[from];
+        let worked = self.worked(now);
+        self.note(now, Outcome::Done);
         let s = self.session.as_mut()?;
-        let worked = (task.secs() - (s.end - now).max(0.0)).max(0.0);
         s.done.push(Done { start: s.start, worked });
-        note(task, s.start, worked);
         match self.plan.get(from + 1) {
             Some(t) => {
                 (s.start, s.end) = (now, now + t.secs());
@@ -245,10 +281,7 @@ impl Focus {
 
     /// Plan bitmeden bırakır; o ana kadarki çalışma kayda geçer.
     pub fn stop(&mut self, now: f64) {
-        if let (Some(i), Some(s)) = (self.current(), &self.session) {
-            let worked = (self.plan[i].secs() - (s.end - now).max(0.0)).max(0.0);
-            note(&self.plan[i], s.start, worked);
-        }
+        self.note(now, Outcome::Quit);
         self.session = None;
     }
 
@@ -308,19 +341,66 @@ impl Focus {
     }
 }
 
-#[cfg(not(test))]
-fn note(task: &Task, start: f64, worked: f64) {
-    use std::io::Write;
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(data_file(HISTORY_FILE));
-    if let Ok(mut f) = file {
-        let day = crate::usage::today();
-        let _ = write!(f, "{day}\t{start:.0}\t{worked:.0}\t{}", task.line());
-    }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Outcome {
+    Done,
+    /// Plan bitmeden bırakıldı.
+    Quit,
+    /// Eski sürümün kaydı: nasıl bittiği bilinmiyor.
+    Old,
 }
 
-#[cfg(test)]
-fn note(_: &Task, _: f64, _: f64) {
-    let _ = HISTORY_FILE;
+/// Geçmişteki bir görev.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Record {
+    pub day: i64,
+    pub start: f64,
+    pub end: f64,
+    /// Çalışılan saniye.
+    pub worked: u32,
+    pub minutes: u32,
+    pub rest: bool,
+    pub outcome: Outcome,
+    pub title: String,
+}
+
+impl Record {
+    fn line(&self) -> String {
+        let how = if self.outcome == Outcome::Quit { "birakti" } else { "tamam" };
+        format!(
+            "v2\t{}\t{:.0}\t{:.0}\t{}\t{}\t{}\t{how}\t{}\n",
+            self.day, self.start, self.end, self.worked, self.minutes, self.rest as u8, self.title
+        )
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let f: Vec<&str> = line.split('\t').collect();
+        // İlk sürüm: gün, başlangıç, süre, dakika, mola, link, ad.
+        if f.len() == 7 {
+            let (start, worked) = (f[1].parse::<f64>().ok()?, f[2].parse::<u32>().ok()?);
+            return Some(Self {
+                day: f[0].parse().ok()?,
+                start,
+                end: start + worked as f64,
+                worked,
+                minutes: f[3].parse().ok()?,
+                rest: f[4] == "1",
+                outcome: Outcome::Old,
+                title: f[6].into(),
+            });
+        }
+        let ["v2", day, start, end, worked, minutes, rest, how, title] = f[..] else { return None };
+        Some(Self {
+            day: day.parse().ok()?,
+            start: start.parse().ok()?,
+            end: end.parse().ok()?,
+            worked: worked.parse().ok()?,
+            minutes: minutes.parse().ok()?,
+            rest: rest == "1",
+            outcome: if how == "birakti" { Outcome::Quit } else { Outcome::Done },
+            title: title.into(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -333,7 +413,7 @@ impl Focus {
             let done = (0..at).map(|i| Done { start: start - 3000.0 * (at - i) as f64, worked: 60.0 }).collect();
             Session { done, start, end, seen: now }
         });
-        Self { plan, session, saved: now_far() }
+        Self { plan, session, saved: now_far(), history: Vec::new() }
     }
 }
 
@@ -389,6 +469,26 @@ mod tests {
         }
         assert_eq!(events, [(2400, Event::Next(0, 1)), (3000, Event::Next(1, 2)), (4200, Event::Finished)]);
         assert!(!f.on());
+    }
+
+    #[test]
+    fn history_keeps_how_it_ended() {
+        let mut f = day();
+        f.start(0.0);
+        f.next(1200.0);
+        f.next(1300.0);
+        f.stop(1360.0);
+        let seen: Vec<_> = f.history.iter().map(|r| (r.worked, r.outcome)).collect();
+        assert_eq!(seen, [(1200, Outcome::Done), (100, Outcome::Done), (60, Outcome::Quit)]);
+        let today = f.history[0].day;
+        assert_eq!(f.worked_today(1360.0, today), 1260, "mola sayılmaz");
+        f.start(2000.0);
+        assert_eq!(f.worked_today(2100.0, today), 1360, "süren görev sayılır");
+        let last = &f.history[2];
+        assert_eq!(Record::parse(last.line().trim_end()), Some(last.clone()));
+        let old = Record::parse("155584\t1798043439\t71\t40\t0\t\tMatematik").unwrap();
+        assert_eq!((old.worked, old.outcome, old.title.as_str()), (71, Outcome::Old, "Matematik"));
+        assert_eq!(Record::parse("bozuk"), None);
     }
 
     #[test]

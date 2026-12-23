@@ -9,6 +9,7 @@ use crate::focus::Focus;
 use crate::lang::{self, english, percent, t};
 use crate::logic::*;
 use crate::plan::{Timer, Todo};
+use crate::report::Report;
 use crate::rules::{Rules, Verdict, exe_of};
 use crate::search::{Item, Kind, Results};
 use crate::shelf;
@@ -81,8 +82,16 @@ pub enum Action {
     TimerStop,
     TodoField,
     FocusStart,
+    /// Bırakmak ister: bekleme başlar.
     FocusEnd,
+    FocusStay,
+    /// Bekleme bitti, gerçekten bırakır.
+    FocusQuit,
     FocusNext,
+    ReportPage,
+    ReportCopy,
+    /// Önceki (-1) veya sonraki (1) gün.
+    ReportDay(i8),
     /// O görevin linkini açar.
     TaskLink(usize),
     TaskField,
@@ -227,6 +236,11 @@ pub struct View<'a> {
     /// Listelerde olmayan açık programların yolları.
     pub unlisted: &'a [String],
     pub quiet_mode: bool,
+    /// Bırakmak için kalan bekleme; 0 ise onay beklenir.
+    pub quitting: Option<u32>,
+    pub report: Option<&'a Report>,
+    /// "DGS 1 sa 20 dk · YouTube 45 dk"
+    pub day_line: &'a str,
     /// Odak sırasında kapatılan son program ve kaç kez kapatıldığı.
     pub blocked: Option<&'a str>,
     /// Şeritte cevap bekleyen soru ve iki düğmesi.
@@ -265,6 +279,8 @@ const NEXT: &str = "\u{E893}";
 /// Buzlu zemin için küçültülmüş görüntünün boyutu.
 const FROST: (i32, i32) = (100, 65);
 
+const BACKWARD: &str = "\u{E76B}";
+const FORWARD: &str = "\u{E76C}";
 const SWAP: &str = "\u{E8AB}";
 const BAN: &str = "\u{F140}";
 const FLAG: &str = "\u{E7C1}";
@@ -1468,6 +1484,73 @@ impl Renderer {
         }
     }
 
+    fn report(&self, r: &Report, v: &View, hits: &mut Vec<Hit>) {
+        let (y, f) = (v.shape.y + 14.0, v.fade);
+        let look = self.look.get();
+        let tall = page_height(v.rows) - 24.0;
+
+        // Dersler
+        let (x, w) = (30.0, 420.0);
+        self.fill(Rect::new(466.0, y, 1.0, tall), 0.0, look.faint, f);
+        self.text(t("Rapor"), &self.fonts.header, Rect::new(x, y, 120.0, 26.0), look.muted, f);
+        self.text(&r.day_text(), &self.fonts.center, Rect::new(x + w - 166.0, y, 136.0, 26.0), look.text, f);
+        for (glyph, step, at) in [(BACKWARD, -1, w - 194.0), (FORWARD, 1, w - 28.0)] {
+            if step > 0 && r.day >= v.today {
+                continue;
+            }
+            let (area, action) = (Rect::new(x + at, y, 28.0, 26.0), Action::ReportDay(step));
+            let c = if v.hover == Some(action) { self.accent(v, 0.55) } else { look.muted };
+            self.text(glyph, &self.fonts.icon_small, area, c, f);
+            hits.push(Hit { area, track: area, action });
+        }
+        if r.lines.is_empty() {
+            let hint = t("Bu gün kayıtlı ders yok.");
+            self.text(hint, &self.fonts.center, Rect::new(x, y + tall / 2.0 - 12.0, w, 24.0), look.muted, f);
+        }
+        let (top, rows) = (y + 32.0, task_rows(v.rows));
+        let from = v.scroll.min(last_scroll(r.lines.len(), rows));
+        self.bar(r.lines.len(), rows, from, x + w + 4.0, top, TASK_H, v);
+        for (i, l) in r.lines.iter().enumerate().skip(from).take(rows) {
+            let row = Rect::new(x, top + (i - from) as f32 * TASK_H, w, TASK_H - 2.0);
+            self.fill(row, 8.0, look.faint, f);
+            // Arkada, planın ne kadarının çalışıldığı.
+            let share = (l.worked as f32 / l.planned.max(1) as f32).clamp(0.0, 1.0);
+            let mut c = self.accent(v, 0.55);
+            c[3] = 0.22;
+            self.fill(Rect { w: (row.w * share).max(8.0), ..row }, 8.0, c, f);
+            let (glyph, c) = match (l.quit, l.done) {
+                (1.., _) => (CROSS, LOW),
+                (_, 1..) => (CHECK, self.accent(v, 0.55)),
+                _ => (BOOK, look.muted),
+            };
+            self.text(glyph, &self.fonts.icon_small, Rect::new(x + 6.0, row.y + 2.0, 24.0, 24.0), c, f);
+            self.text(&l.title, &self.fonts.body, Rect::new(x + 36.0, row.y, w - 206.0, row.h), look.text, f);
+            let time = format!("{} / {}", usage::fmt_secs(l.worked), usage::fmt_secs(l.planned));
+            self.text(&time, &self.fonts.small_right, Rect::new(x + w - 166.0, row.y, 156.0, row.h), look.muted, f);
+        }
+
+        // Özet
+        let (x, w) = (484.0, 286.0);
+        self.text(t("Toplam odak"), &self.fonts.center, Rect::new(x, y + 4.0, w, 22.0), look.muted, f);
+        self.text(&usage::fmt_secs(r.worked), &self.fonts.total, Rect::new(x, y + 28.0, w, 44.0), look.text, f);
+        let mut facts = vec![
+            (t("Tamamlanan görev").to_string(), r.done.to_string()),
+            (t("Erken bırakma").to_string(), r.quits.to_string()),
+            (t("Mola").to_string(), usage::fmt_secs(r.rest)),
+        ];
+        for (site, secs) in r.sites.iter().take(3) {
+            facts.push((format!("{} {site}", t("Ders dışı")), usage::fmt_secs(*secs)));
+        }
+        for (i, (name, value)) in facts.iter().enumerate() {
+            let line = Rect::new(x + 20.0, y + 88.0 + i as f32 * 26.0, w - 40.0, 24.0);
+            self.text(name, &self.fonts.small, line, look.muted, f);
+            self.text(value, &self.fonts.small_right, line, look.text, f);
+        }
+        let wide = Rect::new(x + 20.0, y + 262.0, w - 40.0, 32.0);
+        self.pill(t("Raporu kopyala"), Action::ReportCopy, true, wide, v, hits);
+        self.pill(t("Geri"), Action::ReportPage, false, Rect { y: y + 302.0, ..wide }, v, hits);
+    }
+
     /// İzinli ve yasaklı programlar; yanında listede olmayan açık programlar.
     fn rules(&self, v: &View, hits: &mut Vec<Hit>) {
         let (y, f) = (v.shape.y + 14.0, v.fade);
@@ -1534,6 +1617,9 @@ impl Renderer {
     fn focus(&self, v: &View, hits: &mut Vec<Hit>) {
         if v.rules_open {
             return self.rules(v, hits);
+        }
+        if let Some(report) = v.report {
+            return self.report(report, v, hits);
         }
         let (y, f) = (v.shape.y + 14.0, v.fade);
         let look = self.look.get();
@@ -1654,7 +1740,9 @@ impl Renderer {
                 let r = Rect::new(x, y + 232.0, w, 20.0);
                 self.text(t("Bildirimler susuyor"), &self.fonts.center, r, self.accent(v, 0.55), f);
             }
-            self.pill(t("İzinli ve yasaklı"), Action::RulesPage, false, Rect { y: y + 290.0, ..wide }, v, hits);
+            let low = Rect { y: y + 258.0, h: 30.0, ..wide };
+            self.pill(t("İzinli ve yasaklı"), Action::RulesPage, false, low, v, hits);
+            self.pill(v.day_line, Action::ReportPage, false, Rect { y: y + 298.0, ..low }, v, hits);
             return;
         };
         let task = &v.focus.plan[i];
@@ -1671,8 +1759,22 @@ impl Renderer {
             None => t("Son görev").to_string(),
         };
         self.text(&after, &self.fonts.center, Rect::new(x + 6.0, y + 142.0, w - 12.0, 22.0), look.muted, f);
-        self.pill(t("Bitti, sıradaki"), Action::FocusNext, true, Rect { y: y + 176.0, ..wide }, v, hits);
-        self.pill(t("Odağı bitir"), Action::FocusEnd, false, Rect { y: y + 216.0, ..wide }, v, hits);
+        let (first, second) = (Rect { y: y + 176.0, ..wide }, Rect { y: y + 216.0, ..wide });
+        match v.quitting {
+            None => {
+                self.pill(t("Bitti, sıradaki"), Action::FocusNext, true, first, v, hits);
+                self.pill(t("Odağı bitir"), Action::FocusEnd, false, second, v, hits);
+            }
+            Some(left) => {
+                self.pill(t("Vazgeç, derse dön"), Action::FocusStay, true, first, v, hits);
+                if left > 0 {
+                    let wait = format!("{} 0:{left:02}", t("Bırakmak için bekle"));
+                    self.text(&wait, &self.fonts.center, second, look.muted, f);
+                } else {
+                    self.pill(t("Eminim, bırak"), Action::FocusQuit, false, second, v, hits);
+                }
+            }
+        }
         let half = (wide.w - 8.0) / 2.0;
         let low = Rect { y: y + 256.0, h: 30.0, ..wide };
         if task.link.is_empty() {
@@ -1684,8 +1786,9 @@ impl Renderer {
         }
         let news = if task.rest { Some(t("Mola: her şey serbest")) } else { v.blocked };
         if let Some(text) = news {
-            self.text(text, &self.fonts.center, Rect::new(x, y + 298.0, w, 22.0), look.muted, f);
+            self.text(text, &self.fonts.center, Rect::new(x, y + 288.0, w, 20.0), look.muted, f);
         }
+        self.pill(v.day_line, Action::ReportPage, false, Rect { y: y + 310.0, h: 28.0, ..wide }, v, hits);
     }
 
     fn shelf(&self, v: &View, hits: &mut Vec<Hit>) {
@@ -2287,6 +2390,8 @@ mod tests {
             ("22-cizgi-sure", Mode::Line, Some(&track), &full, Theme::Green, calm, None),
             ("23-odak-plan", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("24-odak", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("29-rapor", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("30-birakma", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("27-kurallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("28-soru", Mode::Strip, Some(&track), &full, Theme::Purple, calm, None),
             ("25-cizgi-odak", Mode::Line, Some(&track), &full, Theme::Purple, calm, None),
@@ -2349,6 +2454,22 @@ mod tests {
             rules.list.push(crate::rules::Rule { exe: exe.into(), path, verdict, force: false });
         }
         let unlisted = [r"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe".to_string()];
+        let line = |title: &str, worked: u32, planned: u32, quit: u32| crate::report::Line {
+            title: title.into(),
+            worked: worked * 60,
+            planned: planned * 60,
+            done: 1 - quit,
+            quit,
+        };
+        let report = Report {
+            day: 155_506,
+            lines: vec![line("Matematik videosu", 40, 40, 0), line("Matematik soru", 31, 40, 1), line("Paragraf", 45, 45, 0)],
+            worked: 116 * 60,
+            rest: 1200,
+            done: 2,
+            quits: 1,
+            sites: vec![("YouTube".into(), 2700), ("Instagram".into(), 540)],
+        };
         let question = format!("Edge {}", t("listende yok, izin verilsin mi?"));
         let mut log = Log::default();
         for i in 0..7 {
@@ -2387,7 +2508,7 @@ mod tests {
                     "9-sure" => Tab::Usage,
                     "20-pano" => Tab::Clips,
                     "21-araclar" => Tab::Tools,
-                    "23-odak-plan" | "24-odak" | "27-kurallar" => Tab::Focus,
+                    "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" => Tab::Focus,
                     "10-raf" | "11-raf-bos" => Tab::Shelf,
                     "12-tema" => Tab::Look,
                     _ => Tab::Home,
@@ -2429,10 +2550,13 @@ mod tests {
                 rules_open: name == "27-kurallar",
                 unlisted: &unlisted,
                 quiet_mode: name == "23-odak-plan",
+                quitting: (name == "30-birakma").then_some(43),
+                report: (name == "29-rapor").then_some(&report),
+                day_line: "DGS 1 sa 20 dk · YouTube 45 dk",
                 blocked: Some("Discord · 2"),
                 ask: (name == "28-soru").then(|| (question.as_str(), t("İzin ver"), t("Yasakla"))),
                 focus: match name {
-                    "24-odak" | "27-kurallar" | "25-cizgi-odak" | "26-serit-odak" => &studying,
+                    "24-odak" | "30-birakma" | "27-kurallar" | "25-cizgi-odak" | "26-serit-odak" => &studying,
                     "23-odak-plan" => &planned,
                     _ => &no_plan,
                 },
@@ -2463,6 +2587,8 @@ mod tests {
             let has = |a: Action| hits.iter().any(|h| h.action == a);
             let told = v.notice.is_some() || v.ask.is_some();
             assert_eq!(has(Action::Answer(false)), name == "28-soru", "{name}");
+            assert_eq!(has(Action::ReportCopy), name == "29-rapor", "{name}");
+            assert_eq!((has(Action::FocusStay), has(Action::FocusQuit)), (name == "30-birakma", false), "{name}");
             assert_eq!(has(Action::Extension), name == "27-kurallar", "{name}");
             assert_eq!(has(Action::RuleAdd(Verdict::Block, 0)), name == "27-kurallar", "{name}");
             assert_eq!(has(Action::Toggle), track.is_some() && mode != Mode::Line && home && !told, "{name}");

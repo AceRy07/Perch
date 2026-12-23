@@ -21,6 +21,7 @@ mod media;
 mod plan;
 mod quiet;
 mod render;
+mod report;
 mod rules;
 mod search;
 mod settings;
@@ -41,6 +42,7 @@ use capture::{Got, Want};
 use clip::{Clips, Data, Raw};
 use enforce::Order;
 use focus::Focus;
+use report::Report;
 use rules::{Rules, Verdict};
 use plan::{Timer, Todos};
 use std::cell::RefCell;
@@ -79,6 +81,9 @@ const WM_DRAGOUT: u32 = WM_APP + 6;
 const WM_RENDER: u32 = WM_APP + 7;
 const WM_CLIP: u32 = WM_APP + 8;
 const WM_CAPTURE: u32 = WM_APP + 9;
+/// Erken bırakmadan önce beklenen süre ve onay için tanınan süre.
+const QUIT_WAIT: u64 = 60;
+const QUIT_FOR: u64 = 300;
 const WM_FOCUS: u32 = WM_APP + 10;
 /// Cevaplanmayan soru şeritte bu kadar kalır, sonra yeniden sorulur.
 const ASK_FOR: Duration = Duration::from_secs(25);
@@ -231,6 +236,10 @@ struct App {
     rules: Rules,
     rules_open: bool,
     site: site::Site,
+    /// Bırakma isteğinin anı ve "artık bırakabilirsin" denip denmediği.
+    quitting: Option<(Instant, bool)>,
+    /// Açık raporun günü.
+    report_day: Option<i64>,
     quiet_mode: bool,
     order: Order,
     order_tx: Sender<Order>,
@@ -300,6 +309,8 @@ impl App {
         };
         let pos = self.seek_preview.or(self.track.as_ref().map(|t| t.position_at(now()))).unwrap_or(0.0);
         let usage = self.usage.lock().unwrap();
+        let report = self.report_day.map(|day| Report::new(&self.focus.history, usage.sites(day), day));
+        let day_line = if self.tab == Tab::Focus { self.day_line(&usage) } else { String::new() };
         let unlisted = if self.rules_open { self.unlisted() } else { Vec::new() };
         let shown = self.asks.first().filter(|a| a.1.is_some());
         let ask = shown.map(|a| (a.0.text(), a.0.buttons()));
@@ -355,6 +366,9 @@ impl App {
             rules_open: self.rules_open,
             unlisted: &unlisted,
             quiet_mode: self.quiet_mode,
+            quitting: self.quitting.map(|q| QUIT_WAIT.saturating_sub(q.0.elapsed().as_secs()) as u32),
+            report: report.as_ref(),
+            day_line: &day_line,
             blocked: blocked.as_deref(),
             ask: ask.as_ref().map(|(text, (yes, no))| (text.as_str(), *yes, *no)),
             clock: plan::second_of_day(),
@@ -461,6 +475,7 @@ impl App {
         if self.mode == Mode::Panel {
             self.leave_search();
             self.rules_open = false;
+            self.report_day = None;
             self.tab = Tab::Home;
         }
         self.carry = None;
@@ -491,6 +506,7 @@ impl App {
         }
         self.leave_search();
         self.rules_open = false;
+        self.report_day = None;
         self.tab = tab;
         self.scroll = 0;
         self.hover = None;
@@ -654,6 +670,35 @@ impl App {
         }
     }
 
+    fn report_on(&self, day: i64) -> Report {
+        Report::new(&self.focus.history, self.usage.lock().unwrap().sites(day), day)
+    }
+
+    /// Bugünün özeti: ders ve ders dışında en çok vakit alan site.
+    fn day_line(&self, usage: &usage::Log) -> String {
+        let today = usage::today();
+        let name = if self.rules.name.is_empty() { lang::t("Odak") } else { &self.rules.name };
+        let mut out = format!("{name} {}", usage::fmt_secs(self.focus.worked_today(blender::now(), today)));
+        if let Some((site, secs)) = usage.sites(today).first().filter(|s| s.1 >= 60) {
+            out += &format!(" · {site} {}", usage::fmt_secs(*secs));
+        }
+        out
+    }
+
+    /// Bekleme bitince haber verir; onay uzun süre gelmezse istek düşer.
+    fn check_quitting(&mut self) {
+        let Some((at, told)) = self.quitting else { return };
+        let waited = at.elapsed().as_secs();
+        if !self.focus.on() || waited > QUIT_WAIT + QUIT_FOR {
+            self.quitting = None;
+        } else if waited >= QUIT_WAIT && !told {
+            self.quitting = Some((at, true));
+            if self.mode != Mode::Panel {
+                self.tell(lang::t("Artık bırakabilirsin").into());
+            }
+        }
+    }
+
     /// Açık olup hiçbir listede olmayan programlar.
     fn unlisted(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
@@ -678,6 +723,7 @@ impl App {
         if !working {
             self.asks.clear();
         }
+        usage::LESSON.store(working, std::sync::atomic::Ordering::Relaxed);
         self.site.publish(self.focus.lesson().map(|(end, task)| (end, self.rules.name.as_str(), task)));
         if order != self.order {
             self.order = order.clone();
@@ -753,6 +799,7 @@ impl App {
     }
 
     fn on_focus(&mut self, event: Option<focus::Event>) {
+        self.check_quitting();
         self.sync_order();
         self.focus.save_session();
         if self.editing.is_some_and(|i| !self.focus.free(i)) {
@@ -765,7 +812,10 @@ impl App {
                 self.open_task(to);
                 self.tell(text);
             }
-            Some(focus::Event::Finished) => self.tell(lang::t("Plan bitti").into()),
+            Some(focus::Event::Finished) => {
+                let worked = usage::fmt_secs(self.focus.worked_today(blender::now(), usage::today()));
+                self.tell(format!("{} · {}: {worked}", lang::t("Plan bitti"), lang::t("Çalıştığın süre")));
+            }
             None => {}
         }
         self.redraw();
@@ -798,6 +848,7 @@ impl App {
             }
             self.on_focus(Some(event));
         }
+        self.check_quitting();
         self.sync_order();
         if let Some(total) = self.timer.finished(now) {
             unsafe {
@@ -1109,7 +1160,10 @@ impl App {
                     let most = |v| self.rules.with(v).len();
                     last_scroll(most(Verdict::Allow).max(most(Verdict::Block)), task_rows(self.rows))
                 }
-                Tab::Focus => last_scroll(self.focus.plan.len(), task_rows(self.rows)),
+                Tab::Focus => {
+                    let lines = self.report_day.map(|day| self.report_on(day).lines.len());
+                    last_scroll(lines.unwrap_or(self.focus.plan.len()), task_rows(self.rows))
+                }
                 _ => return,
             } as i32;
             self.scroll = (self.scroll as i32 - steps.signum() as i32 * 2).clamp(0, last) as usize;
@@ -1341,9 +1395,30 @@ impl App {
                 let event = self.focus.next(blender::now());
                 self.on_focus(event);
             }
-            Action::FocusEnd => {
-                self.focus.stop(blender::now());
-                self.on_focus(None);
+            Action::FocusEnd => self.quitting = Some((Instant::now(), false)),
+            Action::FocusStay => self.quitting = None,
+            Action::FocusQuit => {
+                if self.quitting.is_some_and(|q| q.0.elapsed().as_secs() >= QUIT_WAIT) {
+                    self.focus.stop(blender::now());
+                    self.on_focus(None);
+                }
+            }
+            Action::ReportPage => {
+                self.leave_search();
+                self.report_day = if self.report_day.is_some() { None } else { Some(usage::today()) };
+                self.scroll = 0;
+            }
+            Action::ReportCopy => {
+                if let Some(day) = self.report_day {
+                    self.copy_text(self.report_on(day).text(&self.rules.name));
+                    self.go(Mode::Line);
+                    self.tell(lang::t("Rapor kopyalandı").into());
+                    return;
+                }
+            }
+            Action::ReportDay(step) => {
+                self.report_day = self.report_day.map(|d| (d + step as i64).min(usage::today()));
+                self.scroll = 0;
             }
             Action::QuietMode => {
                 self.quiet_mode = !self.quiet_mode;
@@ -2031,6 +2106,8 @@ fn main() -> Result<()> {
             rules: Rules::load(),
             rules_open: false,
             site: site::Site::load(),
+            quitting: None,
+            report_day: None,
             quiet_mode: settings::data_file(QUIET_FILE).exists(),
             order: Order::default(),
             order_tx,

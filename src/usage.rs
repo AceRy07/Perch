@@ -12,7 +12,7 @@ use windows::Win32::Foundation::{FILETIME, HWND, SYSTEMTIME};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount};
-use windows::Win32::System::Time::SystemTimeToFileTime;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -26,6 +26,10 @@ const KEEP_DAYS: i64 = 30;
 pub const RENDER: &str = "Blender render";
 /// Arkada geçen süre, uygulama yolunun önünde bu işaretle tutulur.
 const BACK: &str = "arka:";
+/// Ders dışında dikkat dağıtan sitelerde geçen süre.
+const SITE: &str = "site:";
+/// Ders sürüyor mu; dersteki YouTube dikkat dağıtma sayılmaz.
+pub static LESSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct App {
     pub path: String,
@@ -34,7 +38,7 @@ pub struct App {
 }
 
 fn in_front(key: &str) -> bool {
-    key != RENDER && !key.starts_with(BACK)
+    key != RENDER && !key.starts_with(BACK) && !key.starts_with(SITE)
 }
 
 /// Gün sırası → uygulama yolu → saniye.
@@ -56,6 +60,14 @@ impl Log {
         self.0.range(days).filter_map(|d| d.1.get(RENDER)).sum()
     }
 
+    /// O gün sitelerde geçen süre, en uzunu başta.
+    pub fn sites(&self, day: i64) -> Vec<(String, u32)> {
+        let all = self.0.get(&day).into_iter().flatten();
+        let mut out: Vec<_> = all.filter_map(|(k, s)| Some((k.strip_prefix(SITE)?.to_string(), *s))).collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out
+    }
+
     /// Son günlerde önde kullanılmış mı.
     fn knows(&self, app: &str) -> bool {
         self.0.values().any(|d| d.contains_key(app))
@@ -65,7 +77,7 @@ impl Log {
     /// tek satırda toplanır.
     pub fn apps(&self, days: std::ops::RangeInclusive<i64>) -> Vec<App> {
         let mut sum: BTreeMap<String, App> = BTreeMap::new();
-        for (key, secs) in self.0.range(days).flat_map(|d| d.1).filter(|a| a.0 != RENDER) {
+        for (key, secs) in self.0.range(days).flat_map(|d| d.1).filter(|a| a.0 != RENDER && !a.0.starts_with(SITE)) {
             let path = key.strip_prefix(BACK).unwrap_or(key);
             let new = || App { path: String::new(), front: 0, back: 0 };
             let app = sum.entry(app_name(path)).or_insert_with(new);
@@ -106,6 +118,17 @@ pub fn today() -> i64 {
     }
 }
 
+/// Günün yılı, ayı ve sayısı.
+pub fn date(day: i64) -> (u16, u16, u16) {
+    let n = day * 864_000_000_000;
+    let t = FILETIME { dwLowDateTime: n as u32, dwHighDateTime: (n >> 32) as u32 };
+    let mut s = SYSTEMTIME::default();
+    unsafe {
+        let _ = FileTimeToSystemTime(&t, &mut s);
+    }
+    (s.wYear, s.wMonth, s.wDay)
+}
+
 pub fn day_name(day: i64) -> &'static str {
     [t("Pzt"), t("Sal"), t("Çar"), t("Per"), t("Cum"), t("Cmt"), t("Paz")][day.rem_euclid(7) as usize]
 }
@@ -133,7 +156,14 @@ pub fn start() -> Arc<Mutex<Log>> {
             std::thread::sleep(Duration::from_secs(EVERY as u64));
             round = round.wrapping_add(1);
             let here = someone_here();
-            let front = front_app();
+            let window = front_window();
+            if here
+                && !LESSON.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(site) = window.as_ref().and_then(|w| crate::enforce::leisure(&w.1, &w.0))
+            {
+                mine.lock().unwrap().add(today(), &format!("{SITE}{site}"), EVERY);
+            }
+            let front = window.map(|w| w.1);
             if here && let Some(app) = &front {
                 mine.lock().unwrap().add(today(), app, EVERY);
             }
@@ -187,10 +217,6 @@ fn someone_here() -> bool {
     }
 }
 
-fn front_app() -> Option<String> {
-    front_window().map(|w| w.1)
-}
-
 /// Öndeki pencerenin başlığı ve programı.
 pub fn front_window() -> Option<(String, String)> {
     unsafe {
@@ -235,7 +261,10 @@ mod tests {
         l.add(101, r"D:\yeni\b.exe", 10);
         let apps: Vec<_> = l.apps(100..=101).into_iter().map(|a| (app_name(&a.path), a.front, a.back)).collect();
         assert_eq!(apps, [("B".into(), 115, 300), ("A".into(), 60, 0), ("C".into(), 0, 40)]);
-        assert_eq!(l.total(101), 110, "arka plan toplama girmez");
+        l.add(101, "site:YouTube", 50);
+        assert_eq!(l.sites(101), [("YouTube".to_string(), 50)]);
+        assert_eq!(l.apps(100..=101).len(), 3, "site program sayılmaz");
+        assert_eq!(l.total(101), 110, "arka plan ve siteler toplama girmez");
         assert!(l.knows(r"C:\b.exe") && !l.knows(r"C:\c.exe"));
         assert_eq!(Log::parse(&l.to_text()), l);
         assert_eq!(Log::parse("bozuk\n1\t2\n"), Log::default());
@@ -248,6 +277,7 @@ mod tests {
         // 22 Aralık 2026 salıdır: 1601'in ilk gününden 155.584 gün sonra.
         assert_eq!(day_name(155_584 - 155_584 % 7), "Pzt");
         assert_eq!((fmt_secs(9), fmt_secs(200), fmt_secs(7500)), ("9 sn".into(), "3 dk".into(), "2 sa 5 dk".into()));
-        println!("bugün: {}", day_name(today()));
+        assert_eq!(date(0), (1601, 1, 1));
+        assert_eq!((date(155_584), day_name(155_584)), ((2026, 12, 23), "Çar"));
     }
 }

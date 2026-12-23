@@ -170,6 +170,16 @@ fn site(exe: &str, title: &str) -> Option<&'static str> {
     }
 }
 
+/// Ders dışı süresi sayılan siteler; burada YouTube'un her sayfası sayılır.
+pub fn leisure(path: &str, title: &str) -> Option<&'static str> {
+    let exe = exe_of(path);
+    site(&exe, title).or_else(|| {
+        let page = title.rsplit_once(" - ")?.0.trim();
+        // Tarayıcı olduğunu `site` ile aynı listeden anla.
+        (site(&exe, "YouTube - x").is_some() && page.ends_with("- YouTube")).then_some("YouTube")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +193,10 @@ mod tests {
         assert_eq!(b("(20) YouTube - Brave"), Some("YouTube"));
         assert_eq!(b("Üslü Sayılar 1 - YouTube - Brave"), None);
         assert_eq!(b("Ana Sayfa / X - Brave"), Some("X"));
+        let l = |t: &str| leisure(r"C:\b\brave.exe", t);
+        assert_eq!(l("Üslü Sayılar 1 - YouTube - Brave"), Some("YouTube"));
+        assert_eq!((l("Instagram - Brave"), l("Gmail - Brave")), (Some("Instagram"), None));
+        assert_eq!(leisure("notepad.exe", "a - YouTube - Not Defteri"), None);
         assert_eq!(site("notepad.exe", "Instagram - Not Defteri"), None);
     }
 
