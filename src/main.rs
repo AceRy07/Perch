@@ -11,6 +11,7 @@ mod desks;
 mod devices;
 #[cfg(feature = "nobetci")]
 mod guard;
+mod focus;
 mod index;
 mod keeper;
 mod lang;
@@ -34,6 +35,7 @@ use search::{Item, Kind, Results};
 use shelf::Shelf;
 use capture::{Got, Want};
 use clip::{Clips, Data, Raw};
+use focus::Focus;
 use plan::{Timer, Todos};
 use std::cell::RefCell;
 use std::sync::mpsc::Sender;
@@ -190,6 +192,9 @@ struct App {
     picked: Vec<[u8; 3]>,
     typed: String,
     typing: bool,
+    focus: Focus,
+    draft: String,
+    editing: Option<usize>,
     effect: Effect,
     tones: [[f32; 3]; 2],
     tones_to: [[f32; 3]; 2],
@@ -295,6 +300,10 @@ impl App {
             todos: &self.todos.0,
             typed: &self.typed,
             typing: self.typing,
+            focus: &self.focus,
+            draft: &self.draft,
+            editing: self.editing,
+            clock: plan::second_of_day(),
             effect: self.effect,
             tones: self.tones,
             levels: &self.levels,
@@ -476,6 +485,14 @@ impl App {
         } else if std::mem::take(&mut self.typing) {
             self.give_keyboard_back();
         }
+        self.stop_editing();
+    }
+
+    /// Görevlerin sırası değişince düzenleme yanlış göreve yazmasın.
+    fn stop_editing(&mut self) {
+        if self.editing.take().is_some() {
+            self.draft.clear();
+        }
     }
 
     /// Yazılan metin: arama kutusu veya yapılacaklar.
@@ -483,6 +500,7 @@ impl App {
         match self.tab {
             Tab::Search => Some(&mut self.query),
             Tab::Tools if self.typing => Some(&mut self.typed),
+            Tab::Focus if self.typing => Some(&mut self.draft),
             _ => None,
         }
     }
@@ -580,8 +598,50 @@ impl App {
         }
     }
 
+    fn on_focus(&mut self, event: Option<focus::Event>) {
+        self.focus.save_session();
+        if self.editing.is_some_and(|i| !self.focus.free(i)) {
+            self.stop_editing();
+        }
+        match event {
+            Some(focus::Event::Next(_, to)) => {
+                let task = &self.focus.plan[to];
+                let text = format!("{}: {} · {} {}", lang::t("Sıradaki"), task.title, task.minutes, lang::t("dk"));
+                self.open_task(to);
+                self.tell(text);
+            }
+            Some(focus::Event::Finished) => self.tell(lang::t("Plan bitti").into()),
+            None => {}
+        }
+        self.redraw();
+    }
+
+    fn open_task(&self, i: usize) {
+        if let Some(task) = self.focus.plan.get(i).filter(|t| focus::is_link(&t.link)) {
+            search::open(&task.link);
+        }
+    }
+
+    fn write_task(&mut self, editing: Option<usize>) {
+        if let Some(i) = editing {
+            self.draft = self.focus.plan[i].typed();
+        } else if self.editing.is_some() {
+            self.draft.clear();
+        }
+        self.editing = editing;
+        if !std::mem::replace(&mut self.typing, true) {
+            self.take_keyboard();
+        }
+    }
+
     fn check_plans(&mut self) {
         let now = blender::now();
+        if let Some(event) = self.focus.tick(now) {
+            unsafe {
+                let _ = MessageBeep(MB_ICONASTERISK);
+            }
+            self.on_focus(Some(event));
+        }
         if let Some(total) = self.timer.finished(now) {
             unsafe {
                 let _ = MessageBeep(MB_ICONASTERISK);
@@ -591,7 +651,7 @@ impl App {
         if let Some(text) = self.todos.due(now) {
             self.tell(format!("{}: {text}", lang::t("Hatırlatma")));
         }
-        if self.timer.on() && self.mode == Mode::Line && self.anim.is_none() {
+        if (self.timer.on() || self.focus.on()) && self.mode == Mode::Line && self.anim.is_none() {
             self.redraw();
         }
     }
@@ -636,6 +696,15 @@ impl App {
     }
 
     fn on_key(&mut self, key: VIRTUAL_KEY) {
+        if self.typing && key == VK_RETURN && self.tab == Tab::Focus {
+            // Anlaşılmayan yazı kutuda kalır, kaybolmaz.
+            if let Some(task) = focus::parse_task(&self.draft) {
+                self.focus.put(self.editing.take(), task);
+                self.draft.clear();
+                self.scroll = last_scroll(self.focus.plan.len(), task_rows(self.rows));
+            }
+            return self.redraw();
+        }
         if self.typing && key == VK_RETURN {
             let typed = std::mem::take(&mut self.typed);
             self.todos.add(&typed, blender::now(), plan::second_of_day());
@@ -879,6 +948,7 @@ impl App {
             let last = match self.tab {
                 Tab::Clips => last_scroll(self.clips.items.len(), clip_rows(self.rows)),
                 Tab::Tools => last_scroll(self.todos.0.len(), todo_rows(self.rows)),
+                Tab::Focus => last_scroll(self.focus.plan.len(), task_rows(self.rows)),
                 _ => return,
             } as i32;
             self.scroll = (self.scroll as i32 - steps.signum() as i32 * 2).clamp(0, last) as usize;
@@ -1100,6 +1170,36 @@ impl App {
             Action::TimerStart(minutes) => self.timer.start(minutes as f64 * 60.0, blender::now()),
             Action::TimerToggle => self.timer.toggle(blender::now()),
             Action::TimerStop => self.timer.stop(),
+            Action::FocusStart => {
+                self.focus.start(blender::now());
+                self.on_focus(None);
+                self.open_task(0);
+            }
+            Action::FocusNext => {
+                let event = self.focus.next(blender::now());
+                self.on_focus(event);
+            }
+            Action::FocusEnd => {
+                self.focus.stop(blender::now());
+                self.on_focus(None);
+            }
+            Action::TaskLink(i) => self.open_task(i),
+            Action::TaskField if !self.typing => self.write_task(None),
+            Action::TaskField => {}
+            Action::TaskEdit(i) => self.write_task(Some(i)),
+            Action::TaskUp(i) => {
+                self.focus.move_by(i, -1);
+                self.stop_editing();
+            }
+            Action::TaskDown(i) => {
+                self.focus.move_by(i, 1);
+                self.stop_editing();
+            }
+            Action::TaskRemove(i) => {
+                self.focus.remove(i);
+                self.stop_editing();
+            }
+            Action::TaskRest(i) => self.focus.toggle_rest(i),
             Action::TodoField if !self.typing => {
                 self.typing = true;
                 self.take_keyboard();
@@ -1381,7 +1481,10 @@ fn drag_out(hwnd: HWND, i: usize) {
 /// parçacıklarında sürer; parçaları sırayla sökmeye çalışmak onların altından
 /// belleği çeker ve program çökerdi. Kalanı Windows temizler.
 fn quit(hwnd: HWND) -> ! {
-    with_app(|a| drop(usage::save(&a.usage.lock().unwrap())));
+    with_app(|a| {
+        let _ = usage::save(&a.usage.lock().unwrap());
+        a.focus.save_session();
+    });
     unsafe {
         let _ = RevokeDragDrop(hwnd);
         let _ = TerminateProcess(GetCurrentProcess(), 0);
@@ -1704,6 +1807,9 @@ fn main() -> Result<()> {
             picked: Vec::new(),
             typed: String::new(),
             typing: false,
+            focus: Focus::load(),
+            draft: String::new(),
+            editing: None,
             effect,
             tones: [[0.2; 3]; 2],
             tones_to: [[0.2; 3]; 2],

@@ -5,6 +5,7 @@ use crate::blender::Job;
 use crate::capture::{self, Want};
 use crate::clip::{Clip, Data};
 use crate::cover::{self, Cover};
+use crate::focus::Focus;
 use crate::lang::{self, english, percent, t};
 use crate::logic::*;
 use crate::plan::{Timer, Todo};
@@ -78,6 +79,18 @@ pub enum Action {
     TimerToggle,
     TimerStop,
     TodoField,
+    FocusStart,
+    FocusEnd,
+    FocusNext,
+    /// O görevin linkini açar.
+    TaskLink(usize),
+    TaskField,
+    TaskEdit(usize),
+    TaskUp(usize),
+    TaskDown(usize),
+    TaskRemove(usize),
+    /// Ders ↔ mola.
+    TaskRest(usize),
     TodoDone(usize),
     TodoRemove(usize),
     /// Blender takip betiğini kur veya kaldır.
@@ -196,6 +209,12 @@ pub struct View<'a> {
     pub todos: &'a [Todo],
     pub typed: &'a str,
     pub typing: bool,
+    pub focus: &'a Focus,
+    /// Ders planının yazma kutusu ve düzenlenen görev.
+    pub draft: &'a str,
+    pub editing: Option<usize>,
+    /// Günün saniyesi; saatler buna göre yazılır.
+    pub clock: u32,
     /// Uygulamalar ve ilk dört masaüstünün kaydırması.
     pub scrolls: [usize; 5],
     pub blender_on: Option<bool>,
@@ -225,6 +244,11 @@ const NEXT: &str = "\u{E893}";
 /// Buzlu zemin için küçültülmüş görüntünün boyutu.
 const FROST: (i32, i32) = (100, 65);
 
+const FLAG: &str = "\u{E7C1}";
+const CUP: &str = "\u{EC32}";
+const BOOK: &str = "\u{E82D}";
+const UP: &str = "\u{E70E}";
+const DOWN: &str = "\u{E70D}";
 const PASTE: &str = "\u{E77F}";
 const WRENCH: &str = "\u{E90F}";
 const PIN: &str = "\u{E718}";
@@ -264,6 +288,8 @@ struct Fonts {
     header: IDWriteTextFormat,
     huge: IDWriteTextFormat,
     tiny: IDWriteTextFormat,
+    total: IDWriteTextFormat,
+    now: IDWriteTextFormat,
     center: IDWriteTextFormat,
     /// Uzun adlar için gittikçe küçülen, satıra bölünen yazılar.
     fit: Vec<IDWriteTextFormat>,
@@ -447,6 +473,7 @@ impl Renderer {
             Tab::Search => self.search(v, hits),
             Tab::Clips => self.clips(v, hits),
             Tab::Tools => self.tools(v, hits),
+            Tab::Focus => self.focus(v, hits),
             Tab::Usage => self.usage(v, hits),
             Tab::Shelf => self.shelf(v, hits),
             Tab::Look => self.looks(v, hits),
@@ -590,8 +617,14 @@ impl Renderer {
             let _ = self.frosted(b, body, s.r);
         }
         self.fill(body, s.r, color, 1.0);
-        // Zamanlayıcı geri sayarken çizgi kısalır, render ilerledikçe dolar.
-        let part = if v.timer.on() { Some(v.timer.share(v.now)) } else { v.render.map(|j| j.done()) };
+        // Odak ve zamanlayıcı geri sayarken çizgi kısalır, render ilerledikçe dolar.
+        let part = if v.focus.on() {
+            Some(v.focus.share(v.now))
+        } else if v.timer.on() {
+            Some(v.timer.share(v.now))
+        } else {
+            v.render.map(|j| j.done())
+        };
         if let (Mode::Line, Some(part)) = (v.mode, part) {
             let w = (body.w * part).max(4.0);
             self.fill(Rect { w, ..body }, s.r, self.accent(v, 0.55), 1.0);
@@ -717,9 +750,10 @@ impl Renderer {
         }
         let name = Rect::new(left, y + 2.0, x + 364.0 - left, 36.0);
         self.fitted(&heading(t), &self.fonts.fit_strip, name, self.look.get().text, f);
-        if low.is_none() && v.timer.on() {
+        if low.is_none() && (v.focus.on() || v.timer.on()) {
             let r = Rect::new(x + 356.0, y, 56.0, 40.0);
-            self.text(&v.timer.text(v.now), &self.fonts.small_right, r, self.accent(v, 0.55), f);
+            let left = if v.focus.on() { v.focus.clock(v.now) } else { v.timer.text(v.now) };
+            self.text(&left, &self.fonts.small_right, r, self.accent(v, 0.55), f);
         } else if let (None, Some(job)) = (low, v.render) {
             self.blender_icon(v, x + 366.0, y + 12.0);
             let done = percent((job.done() * 100.0).floor());
@@ -1005,7 +1039,7 @@ impl Renderer {
             let rail = Rect::new(left + 24.0, y + 12.0, 60.0, 6.0);
             self.fill(rail, 3.0, self.look.get().rail, f);
             self.fill(Rect { w: (rail.w * job.done()).max(6.0), ..rail }, 3.0, self.accent(v, 0.55), f);
-            let text = Rect::new(left + 94.0, y + 3.0, 545.0 - left - 94.0, 24.0);
+            let text = Rect::new(left + 94.0, y + 3.0, 516.0 - left - 94.0, 24.0);
             self.text(&job.text(v.now), &self.fonts.small, text, self.look.get().muted, f);
         }
     }
@@ -1032,6 +1066,7 @@ impl Renderer {
                 Tab::Search => LENS,
                 Tab::Clips => PASTE,
                 Tab::Tools => WRENCH,
+                Tab::Focus => FLAG,
                 Tab::Usage => CLOCK,
                 Tab::Shelf => BOX,
                 Tab::Look => PAINT,
@@ -1338,20 +1373,7 @@ impl Renderer {
         let (x, w) = (522.0, 248.0);
         self.text(t("Yapılacaklar"), &self.fonts.header, Rect::new(x, y, w, 26.0), look.muted, f);
         let field = Rect::new(x, y + 32.0, w, 30.0);
-        self.fill(field, 9.0, if v.typing { look.rail } else { look.faint }, f);
-        let inner = Rect::new(x + 10.0, field.y, w - 20.0, 30.0);
-        if v.typed.is_empty() {
-            let hint = t("Yeni ekle, örneğin: Render'a bak 18:00");
-            // İmleç yazının üstüne binmesin.
-            let shift = if v.typing { 5.0 } else { 0.0 };
-            self.text(hint, &self.fonts.tiny, Rect { x: inner.x + shift, ..inner }, look.muted, f);
-        } else {
-            self.text(v.typed, &self.fonts.small, inner, look.text, f);
-        }
-        if v.typing {
-            let end = inner.x + self.width(v.typed, &self.fonts.small).min(inner.w) + 1.0;
-            self.fill(Rect::new(end, field.y + 7.0, 1.5, 16.0), 0.5, self.accent(v, 0.55), f);
-        }
+        self.field(field, v.typed, t("Yeni ekle, örneğin: Render'a bak 18:00"), v.typing, v);
         hits.push(Hit { area: field, track: field, action: Action::TodoField });
         let (top, rows) = (y + 68.0, todo_rows(v.rows));
         let from = v.scroll.min(last_scroll(v.todos.len(), rows));
@@ -1388,6 +1410,161 @@ impl Renderer {
                 self.text(CROSS, &self.fonts.icon_small, area, c, f);
             }
             hits.push(Hit { area, track: area, action: remove });
+        }
+    }
+
+    /// Yazma kutusu. Uzun metinde son yazılan taraf görünür.
+    fn field(&self, r: Rect, typed: &str, hint: &str, typing: bool, v: &View) {
+        let (look, f) = (self.look.get(), v.fade);
+        self.fill(r, 9.0, if typing { look.rail } else { look.faint }, f);
+        let inner = Rect::new(r.x + 10.0, r.y, r.w - 20.0, r.h);
+        let long = self.width(typed, &self.fonts.small);
+        let over = (long - inner.w + 2.0).max(0.0);
+        if typed.is_empty() {
+            // İmleç yazının üstüne binmesin.
+            let shift = if typing { 5.0 } else { 0.0 };
+            self.text(hint, &self.fonts.tiny, Rect { x: inner.x + shift, ..inner }, look.muted, f);
+        } else {
+            unsafe { self.canvas().PushAxisAlignedClip(&d2d(inner), D2D1_ANTIALIAS_MODE_ALIASED) };
+            let whole = Rect { x: inner.x - over, w: long + 4.0, ..inner };
+            self.text(typed, &self.fonts.small, whole, look.text, f);
+            unsafe { self.canvas().PopAxisAlignedClip() };
+        }
+        if typing {
+            let end = inner.x + long - over + 1.0;
+            let bar = Rect::new(end, r.y + (r.h - 16.0) / 2.0, 1.5, 16.0);
+            self.fill(bar, 0.5, self.accent(v, 0.55), f);
+        }
+    }
+
+    fn focus(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (y, f) = (v.shape.y + 14.0, v.fade);
+        let look = self.look.get();
+        let tall = page_height(v.rows) - 24.0;
+        let time = |at: f64| {
+            let s = (v.clock as f64 + at - v.now).rem_euclid(86_400.0) as u32;
+            format!("{:02}:{:02}", s / 3600, s / 60 % 60)
+        };
+        let starts = v.focus.starts(v.now);
+        let current = v.focus.current();
+
+        // Plan
+        let (x, w) = (30.0, 420.0);
+        self.fill(Rect::new(466.0, y, 1.0, tall), 0.0, look.faint, f);
+        self.text(t("Bugünün planı"), &self.fonts.header, Rect::new(x, y, 150.0, 26.0), look.muted, f);
+        if let Some(end) = starts.last().filter(|_| !v.focus.plan.is_empty()) {
+            let label = if current.is_some() { t("Bitiş") } else { t("Şimdi başlarsan bitiş") };
+            let r = Rect::new(x + 150.0, y, w - 156.0, 26.0);
+            self.text(&format!("{label} {}", time(*end)), &self.fonts.small_right, r, look.muted, f);
+        } else {
+            let hint = t("Planın boş. Aşağıya ilk görevini yaz.");
+            self.text(hint, &self.fonts.center, Rect::new(x, y + tall / 2.0 - 24.0, w, 24.0), look.muted, f);
+        }
+        let (top, rows) = (y + 32.0, task_rows(v.rows));
+        let from = v.scroll.min(last_scroll(v.focus.plan.len(), rows));
+        self.bar(v.focus.plan.len(), rows, from, x + w + 4.0, top, TASK_H, v);
+        for (i, task) in v.focus.plan.iter().enumerate().skip(from).take(rows) {
+            let row = Rect::new(x, top + (i - from) as f32 * TASK_H, w, TASK_H - 2.0);
+            let (now, over) = (current == Some(i), current.is_some_and(|c| i < c));
+            let free = v.focus.free(i);
+            let buttons = [
+                (UP, Action::TaskUp(i), i > 0 && v.focus.free(i - 1)),
+                (DOWN, Action::TaskDown(i), v.focus.free(i + 1)),
+                (CROSS, Action::TaskRemove(i), true),
+            ];
+            let mine = [Action::TaskEdit(i), Action::TaskRest(i), Action::TaskLink(i)];
+            let hover = v.hover.is_some_and(|h| mine.contains(&h) || buttons.iter().any(|b| b.1 == h));
+            if now || v.editing == Some(i) {
+                self.fill(row, 8.0, look.rail, f);
+            } else if hover {
+                self.fill(row, 8.0, look.faint, f);
+            }
+            if free {
+                hits.push(Hit { area: row, track: row, action: Action::TaskEdit(i) });
+            }
+            let color = if over { look.muted } else { look.text };
+            let icon = Rect::new(x + 4.0, row.y + 2.0, 24.0, 24.0);
+            let (glyph, tint) = match (over, task.rest) {
+                (true, _) => (CHECK, self.accent(v, 0.55)),
+                (_, true) => (CUP, if now { self.accent(v, 0.55) } else { look.muted }),
+                (_, false) => (BOOK, if now { self.accent(v, 0.55) } else { look.muted }),
+            };
+            self.text(glyph, &self.fonts.icon, icon, tint, f);
+            if free {
+                hits.push(Hit { area: icon, track: icon, action: Action::TaskRest(i) });
+            }
+            self.text(&time(starts[i]), &self.fonts.small, Rect::new(x + 34.0, row.y, 40.0, row.h), look.muted, f);
+            let tools = if hover && free { 78.0 } else { 0.0 };
+            let mut right = x + w - 6.0 - tools;
+            let minutes = format!("{} {}", task.minutes, t("dk"));
+            self.text(&minutes, &self.fonts.small_right, Rect::new(right - 50.0, row.y, 50.0, row.h), look.muted, f);
+            right -= 54.0;
+            if !task.link.is_empty() {
+                let area = Rect::new(right - 24.0, row.y + 2.0, 24.0, 24.0);
+                let on = v.hover == Some(Action::TaskLink(i));
+                let c = if on { self.accent(v, 0.55) } else { look.muted };
+                self.text(LINK, &self.fonts.icon_small, area, c, f);
+                hits.push(Hit { area, track: area, action: Action::TaskLink(i) });
+                right -= 26.0;
+            }
+            let name = Rect::new(x + 78.0, row.y, right - x - 82.0, row.h);
+            self.text(&task.title, &self.fonts.body, name, color, f);
+            for (n, (glyph, action, can)) in buttons.into_iter().enumerate() {
+                if !(hover && free && can) {
+                    continue;
+                }
+                let area = Rect::new(x + w - 82.0 + n as f32 * 26.0, row.y + 2.0, 24.0, 24.0);
+                let c = match v.hover == Some(action) {
+                    true if glyph == CROSS => DANGER,
+                    true => self.accent(v, 0.55),
+                    false => look.muted,
+                };
+                self.text(glyph, &self.fonts.icon_small, area, c, f);
+                hits.push(Hit { area, track: area, action });
+            }
+        }
+        let field = Rect::new(x, v.shape.y + page_height(v.rows) - 38.0, w, 30.0);
+        self.field(field, v.draft, t("Görev, dakika, istersen link: Matematik 40"), v.typing, v);
+        hits.push(Hit { area: field, track: field, action: Action::TaskField });
+
+        // Sayaç
+        let (x, w) = (484.0, 286.0);
+        let wide = Rect::new(x + 20.0, 0.0, w - 40.0, 34.0);
+        let Some(i) = current else {
+            let (work, rest) = v.focus.totals();
+            let total = usage::fmt_secs((work + rest) * 60);
+            self.text(&total, &self.fonts.total, Rect::new(x, y + 84.0, w, 44.0), look.text, f);
+            let parts = format!(
+                "{} {} · {} {}",
+                usage::fmt_secs(work * 60),
+                t("ders"),
+                usage::fmt_secs(rest * 60),
+                t("mola")
+            );
+            if work + rest > 0 {
+                self.text(&parts, &self.fonts.center, Rect::new(x, y + 130.0, w, 22.0), look.muted, f);
+                self.pill(t("Odağı başlat"), Action::FocusStart, true, Rect { y: y + 176.0, ..wide }, v, hits);
+            }
+            return;
+        };
+        let task = &v.focus.plan[i];
+        let count = format!("{} / {}", i + 1, v.focus.plan.len());
+        self.text(&count, &self.fonts.center, Rect::new(x, y + 6.0, w, 22.0), look.muted, f);
+        self.text(&task.title, &self.fonts.now, Rect::new(x + 6.0, y + 30.0, w - 12.0, 26.0), look.text, f);
+        self.text(&v.focus.clock(v.now), &self.fonts.huge, Rect::new(x, y + 62.0, w, 56.0), look.text, f);
+        let rail = Rect::new(x + 20.0, y + 128.0, w - 40.0, 6.0);
+        self.fill(rail, 3.0, look.faint, f);
+        let done = Rect { w: (rail.w * (1.0 - v.focus.share(v.now))).max(6.0), ..rail };
+        self.fill(done, 3.0, self.accent(v, 0.55), f);
+        let after = match v.focus.plan.get(i + 1) {
+            Some(n) => format!("{}: {} · {} {}", t("Sonra"), n.title, n.minutes, t("dk")),
+            None => t("Son görev").to_string(),
+        };
+        self.text(&after, &self.fonts.center, Rect::new(x + 6.0, y + 142.0, w - 12.0, 22.0), look.muted, f);
+        self.pill(t("Bitti, sıradaki"), Action::FocusNext, true, Rect { y: y + 184.0, ..wide }, v, hits);
+        self.pill(t("Odağı bitir"), Action::FocusEnd, false, Rect { y: y + 226.0, ..wide }, v, hits);
+        if !task.link.is_empty() {
+            self.pill(t("Linki aç"), Action::TaskLink(i), false, Rect { y: y + 268.0, ..wide }, v, hits);
         }
     }
 
@@ -1877,6 +2054,8 @@ fn fonts(factory: &IDWriteFactory) -> Result<Fonts> {
             center: make(ui, normal, 12.0, center)?,
             huge: make(ui, semi, 38.0, center)?,
             tiny: make(ui, normal, 11.0, left)?,
+            total: make(ui, semi, 28.0, center)?,
+            now: make(ui, semi, 16.0, center)?,
             fit: vec![make(ui, semi, 18.0, left)?, wrapped(semi, 15.0)?, wrapped(semi, 12.0)?],
             fit_strip: vec![make(ui, normal, 13.0, left)?, wrapped(normal, 11.0)?, make(ui, normal, 12.0, center)?],
         })
@@ -1986,6 +2165,10 @@ mod tests {
             ("18-serit-render", Mode::Strip, Some(&track), &full, Theme::Orange, loud, None),
             ("19-haber", Mode::Strip, Some(&track), &full, Theme::Green, calm, None),
             ("22-cizgi-sure", Mode::Line, Some(&track), &full, Theme::Green, calm, None),
+            ("23-odak-plan", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("24-odak", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("25-cizgi-odak", Mode::Line, Some(&track), &full, Theme::Purple, calm, None),
+            ("26-serit-odak", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
             ("20-pano", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("21-araclar", Mode::Panel, Some(&track), &full, Theme::Green, loud, None),
             ("16-cam", Mode::Panel, Some(&track), &full, Theme::Blue, loud, None),
@@ -2031,6 +2214,13 @@ mod tests {
         let clips = history.shown();
         let (off, running) = (Timer::default(), Timer::sample(1500.0, 1700.0 + 1093.0));
         let todos = crate::plan::Todos(Todo::samples(english()));
+        let lessons: [&str; 6] = if english() {
+            ["Math video 40 https://a.b", "Break 10", "Math problems 40", "Break 10", "Reading 45", "Write down mistakes 15"]
+        } else {
+            ["Matematik videosu 40 https://a.b", "Mola 10", "Matematik soru 40", "Mola 10", "Paragraf 45", "Yanlışları yaz 15"]
+        };
+        let (no_plan, planned) = (Focus::default(), Focus::sample(&lessons, None));
+        let studying = Focus::sample(&lessons, Some((2, 1700.0, 1634.0)));
         let mut log = Log::default();
         for i in 0..7 {
             log.add(155_500 + i, r"C:\Program Files\Blender\blender.exe", 2000 + 1500 * i as u32);
@@ -2068,6 +2258,7 @@ mod tests {
                     "9-sure" => Tab::Usage,
                     "20-pano" => Tab::Clips,
                     "21-araclar" => Tab::Tools,
+                    "23-odak-plan" | "24-odak" => Tab::Focus,
                     "10-raf" | "11-raf-bos" => Tab::Shelf,
                     "12-tema" => Tab::Look,
                     _ => Tab::Home,
@@ -2105,6 +2296,14 @@ mod tests {
                 todos: &todos.0,
                 typed: "",
                 typing: name == "21-araclar",
+                focus: match name {
+                    "24-odak" | "25-cizgi-odak" | "26-serit-odak" => &studying,
+                    "23-odak-plan" => &planned,
+                    _ => &no_plan,
+                },
+                draft: if name == "23-odak-plan" { "Geometri 30 https://www.youtube.com/playlist?list=ornek-liste-adresi-uzun" } else { "" },
+                editing: (name == "23-odak-plan").then_some(3),
+                clock: 19 * 3600,
                 scrolls: if name == "7-kalabalik" { [0, 0, 5, 0, 0] } else { [0; 5] },
                 blender_on: Some(true),
                 autostart: false,
@@ -2133,6 +2332,8 @@ mod tests {
             assert_eq!(has(song), track.is_some() && mode == Mode::Panel && home, "{name}");
             assert_eq!(has(Action::Tab(Tab::Look)), mode == Mode::Panel, "{name}");
             assert_eq!(has(Action::ResultFolder(1)), name == "8-ara", "{name}");
+            assert_eq!((has(Action::FocusStart), has(Action::FocusNext)), (name == "23-odak-plan", name == "24-odak"), "{name}");
+            assert_eq!(has(Action::TaskEdit(1)), name == "23-odak-plan", "{name}: başlamış görev kilitli");
             assert_eq!(has(Action::ClipClear), name == "20-pano", "{name}");
             assert_eq!(has(Action::TimerStop) && has(Action::TodoDone(2)), name == "21-araclar", "{name}");
             assert_eq!(has(Action::ShelfItem(2)), name == "10-raf", "{name}");

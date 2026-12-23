@@ -353,6 +353,13 @@ pub fn clip_rows(rows: usize) -> usize {
     ((page_height(rows) - 48.0) / CLIP_H) as usize
 }
 
+pub const TASK_H: f32 = 30.0;
+
+/// Ders planına sığan satır sayısı; altta yazma kutusu durur.
+pub fn task_rows(rows: usize) -> usize {
+    ((page_height(rows) - 90.0) / TASK_H) as usize
+}
+
 pub const TODO_H: f32 = 28.0;
 
 pub fn todo_rows(rows: usize) -> usize {
@@ -562,14 +569,15 @@ pub enum Tab {
     Search,
     Clips,
     Tools,
+    Focus,
     Usage,
     Shelf,
     Look,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] =
-        [Tab::Home, Tab::Search, Tab::Clips, Tab::Tools, Tab::Usage, Tab::Shelf, Tab::Look];
+    pub const ALL: [Tab; 8] =
+        [Tab::Home, Tab::Search, Tab::Clips, Tab::Tools, Tab::Focus, Tab::Usage, Tab::Shelf, Tab::Look];
 }
 
 /// Elle seçilen oynatıcı, başka biri yeni çalmaya başlayana kadar gösterilir.

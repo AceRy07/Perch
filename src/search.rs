@@ -340,7 +340,8 @@ fn load_recent() -> Vec<Item> {
 }
 
 /// Spotify gibi adresle açılan uygulamalar için; barı bekletmez.
-pub fn open(target: &'static str) {
+pub fn open(target: &str) {
+    let target = target.to_string();
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let target = HSTRING::from(target);

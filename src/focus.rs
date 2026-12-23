@@ -1,0 +1,414 @@
+//! Odak modu: ders planı ve sayaç. Plan ve oturum yalnızca uygulamanın
+//! klasöründe durur.
+
+use crate::logic::fold_into;
+use crate::settings::data_file;
+
+const PLAN_FILE: &str = "odak-plan.txt";
+const SESSION_FILE: &str = "odak-oturum.txt";
+/// Biten görevler; gün sonu raporu buradan çıkar.
+const HISTORY_FILE: &str = "odak-gecmis.txt";
+/// Bundan uzun kopukluk, bilgisayarın kapalı veya uykuda olduğunu gösterir.
+const AWAY: f64 = 60.0;
+const SAVE_EVERY: f64 = 20.0;
+const USUAL_MINUTES: u32 = 25;
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Task {
+    pub title: String,
+    pub minutes: u32,
+    pub link: String,
+    pub rest: bool,
+}
+
+/// Bitirilmiş veya geçilmiş görev.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Done {
+    start: f64,
+    worked: f64,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct Session {
+    /// Bitenler; sıradaki görevin planda kaçıncı olduğunu da verir.
+    done: Vec<Done>,
+    start: f64,
+    end: f64,
+    /// Sayacın en son işlediği an.
+    seen: f64,
+}
+
+#[derive(PartialEq, Debug)]
+pub enum Event {
+    /// Biten görev ve başlayan görevin sırası.
+    Next(usize, usize),
+    Finished,
+}
+
+#[derive(Default)]
+pub struct Focus {
+    pub plan: Vec<Task>,
+    session: Option<Session>,
+    saved: f64,
+}
+
+/// Yazılan satırdan görev: "Matematik videosu 40 https://…"
+pub fn parse_task(typed: &str) -> Option<Task> {
+    let mut link = String::new();
+    let mut words: Vec<&str> = Vec::new();
+    for w in typed.split_whitespace() {
+        if is_link(w) { link = w.to_string() } else { words.push(w) }
+    }
+    let unit = |w: &str| ["dk", "dk.", "dakika", "min", "m"].contains(&w.to_lowercase().as_str());
+    if words.len() > 2 && words.last().is_some_and(|w| unit(w)) {
+        words.pop();
+    }
+    let number = |w: &str| {
+        let digits = w.trim_end_matches(|c: char| c.is_alphabetic());
+        let rest = &w[digits.len()..];
+        digits.parse::<u32>().ok().filter(|n| (1..=600).contains(n) && (rest.is_empty() || unit(rest)))
+    };
+    let minutes = if words.len() > 1 { words.last().and_then(|w| number(w)) } else { None };
+    if minutes.is_some() {
+        words.pop();
+    }
+    let title = words.join(" ");
+    (!title.is_empty()).then(|| Task { rest: is_rest(&title), title, minutes: minutes.unwrap_or(USUAL_MINUTES), link })
+}
+
+pub fn is_link(w: &str) -> bool {
+    w.starts_with("https://") || w.starts_with("http://")
+}
+
+fn is_rest(title: &str) -> bool {
+    let mut folded = Vec::new();
+    fold_into(title.as_bytes(), &mut folded);
+    ["mola", "break", "ara"].iter().any(|r| folded == r.as_bytes() || folded.starts_with(format!("{r} ").as_bytes()))
+}
+
+impl Task {
+    /// Düzenleme kutusuna konan hali; `parse_task` aynen geri okur.
+    pub fn typed(&self) -> String {
+        let link = if self.link.is_empty() { String::new() } else { format!(" {}", self.link) };
+        format!("{} {}{link}", self.title, self.minutes)
+    }
+
+    fn secs(&self) -> f64 {
+        self.minutes as f64 * 60.0
+    }
+
+    fn line(&self) -> String {
+        format!("{}\t{}\t{}\t{}\n", self.minutes, self.rest as u8, self.link, self.title)
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let p: Vec<&str> = line.splitn(4, '\t').collect();
+        let [minutes, rest, link, title] = p[..] else { return None };
+        let link = if is_link(link) { link.to_string() } else { String::new() };
+        let minutes = minutes.parse().ok().filter(|m| (1..=600).contains(m))?;
+        Some(Self { title: title.trim().into(), minutes, link, rest: rest == "1" }).filter(|t| !t.title.is_empty())
+    }
+}
+
+impl Session {
+    fn text(&self) -> String {
+        let done: String = self.done.iter().map(|d| format!("{} {}\n", d.start, d.worked)).collect();
+        format!("{} {} {}\n{done}", self.start, self.end, self.seen)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let numbers = |l: &str| l.split(' ').map(str::parse::<f64>).collect::<Result<Vec<_>, _>>().ok();
+        let mut lines = text.lines();
+        let [start, end, seen] = numbers(lines.next()?)?[..] else { return None };
+        let mut done = Vec::new();
+        for l in lines {
+            let [start, worked] = numbers(l)?[..] else { return None };
+            done.push(Done { start, worked });
+        }
+        Some(Self { done, start, end, seen })
+    }
+}
+
+impl Focus {
+    pub fn load() -> Self {
+        let read = |f| std::fs::read_to_string(data_file(f)).unwrap_or_default();
+        let plan: Vec<Task> = read(PLAN_FILE).lines().filter_map(Task::parse).collect();
+        // Plan elle değiştirildiyse artık olmayan bir görevde kalınmasın.
+        let session = Session::parse(&read(SESSION_FILE)).filter(|s| s.done.len() < plan.len());
+        Self { plan, session, saved: 0.0 }
+    }
+
+    pub fn save_plan(&self) {
+        let _ = std::fs::write(data_file(PLAN_FILE), self.plan.iter().map(Task::line).collect::<String>());
+    }
+
+    pub fn save_session(&self) {
+        let file = data_file(SESSION_FILE);
+        match &self.session {
+            Some(s) => {
+                // Yarım yazılmış oturum okunmasın.
+                let temp = data_file("odak-oturum.yeni");
+                if std::fs::write(&temp, s.text()).is_ok() {
+                    let _ = std::fs::rename(temp, file);
+                }
+            }
+            None => drop(std::fs::remove_file(file)),
+        }
+    }
+
+    pub fn on(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Şu anki görevin sırası.
+    pub fn current(&self) -> Option<usize> {
+        self.session.as_ref().map(|s| s.done.len())
+    }
+
+    pub fn left(&self, now: f64) -> f64 {
+        self.session.as_ref().map_or(0.0, |s| (s.end - now).max(0.0))
+    }
+
+    /// Kalanın bütüne oranı.
+    pub fn share(&self, now: f64) -> f32 {
+        let total = self.current().map_or(1.0, |i| self.plan[i].secs());
+        (self.left(now) / total).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn clock(&self, now: f64) -> String {
+        let s = self.left(now).ceil() as u32;
+        if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+    }
+
+    /// Her görevin başlangıcı ve sonda planın bitişi. Başlamadıysa şimdi
+    /// başlanmış gibi hesaplanır.
+    pub fn starts(&self, now: f64) -> Vec<f64> {
+        let mut out: Vec<f64> = Vec::new();
+        let mut at = now;
+        if let Some(s) = &self.session {
+            out.extend(s.done.iter().map(|d| d.start));
+            out.push(s.start);
+            at = s.end.max(now);
+        }
+        for t in self.plan.iter().skip(out.len()) {
+            out.push(at);
+            at += t.secs();
+        }
+        out.push(at);
+        out
+    }
+
+    /// Ders ve mola dakikaları.
+    pub fn totals(&self) -> (u32, u32) {
+        let sum = |rest| self.plan.iter().filter(|t| t.rest == rest).map(|t| t.minutes).sum();
+        (sum(false), sum(true))
+    }
+
+    pub fn start(&mut self, now: f64) {
+        if self.session.is_none()
+            && let Some(t) = self.plan.first()
+        {
+            self.session = Some(Session { done: Vec::new(), start: now, end: now + t.secs(), seen: now });
+        }
+    }
+
+    /// Şu anki görevi bitirir ve sıradakine geçer.
+    pub fn next(&mut self, now: f64) -> Option<Event> {
+        let from = self.current()?;
+        let task = &self.plan[from];
+        let s = self.session.as_mut()?;
+        let worked = (task.secs() - (s.end - now).max(0.0)).max(0.0);
+        s.done.push(Done { start: s.start, worked });
+        note(task, s.start, worked);
+        match self.plan.get(from + 1) {
+            Some(t) => {
+                (s.start, s.end) = (now, now + t.secs());
+                Some(Event::Next(from, from + 1))
+            }
+            None => {
+                self.session = None;
+                Some(Event::Finished)
+            }
+        }
+    }
+
+    /// Plan bitmeden bırakır; o ana kadarki çalışma kayda geçer.
+    pub fn stop(&mut self, now: f64) {
+        if let (Some(i), Some(s)) = (self.current(), &self.session) {
+            let worked = (self.plan[i].secs() - (s.end - now).max(0.0)).max(0.0);
+            note(&self.plan[i], s.start, worked);
+        }
+        self.session = None;
+    }
+
+    /// Saniyede bir çağrılır. Bilgisayar kapalıyken geçen süre sayılmaz:
+    /// görev kaldığı yerden sürer.
+    pub fn tick(&mut self, now: f64) -> Option<Event> {
+        let s = self.session.as_mut()?;
+        let gap = now - s.seen;
+        // Saat geri alındıysa da kalan süre değişmesin.
+        if !(-AWAY..=AWAY).contains(&gap) {
+            s.end += gap;
+        }
+        s.seen = now;
+        let over = now >= s.end;
+        let event = if over { self.next(now) } else { None };
+        if event.is_some() || (now - self.saved).abs() >= SAVE_EVERY {
+            self.saved = now;
+            self.save_session();
+        }
+        event
+    }
+
+    /// Başlamış görevler yerinde kalır, yalnızca sonrakiler değişebilir.
+    pub fn free(&self, i: usize) -> bool {
+        i < self.plan.len() && self.current().is_none_or(|c| i > c)
+    }
+
+    /// `at` düzenlenen görev; yoksa sona eklenir.
+    pub fn put(&mut self, at: Option<usize>, task: Task) {
+        match at.filter(|i| self.free(*i)) {
+            Some(i) => self.plan[i] = task,
+            None => self.plan.push(task),
+        }
+        self.save_plan();
+    }
+
+    pub fn remove(&mut self, i: usize) {
+        if self.free(i) {
+            self.plan.remove(i);
+            self.save_plan();
+        }
+    }
+
+    pub fn move_by(&mut self, i: usize, step: isize) {
+        let to = i.wrapping_add_signed(step);
+        if self.free(i) && self.free(to) {
+            self.plan.swap(i, to);
+            self.save_plan();
+        }
+    }
+
+    pub fn toggle_rest(&mut self, i: usize) {
+        if self.free(i) {
+            self.plan[i].rest = !self.plan[i].rest;
+            self.save_plan();
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn note(task: &Task, start: f64, worked: f64) {
+    use std::io::Write;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(data_file(HISTORY_FILE));
+    if let Ok(mut f) = file {
+        let day = crate::usage::today();
+        let _ = write!(f, "{day}\t{start:.0}\t{worked:.0}\t{}", task.line());
+    }
+}
+
+#[cfg(test)]
+fn note(_: &Task, _: f64, _: f64) {
+    let _ = HISTORY_FILE;
+}
+
+#[cfg(test)]
+impl Focus {
+    pub fn sample(tasks: &[&str], running: Option<(usize, f64, f64)>) -> Self {
+        let plan: Vec<Task> = tasks.iter().filter_map(|t| parse_task(t)).collect();
+        let session = running.map(|(at, now, left)| {
+            let end = now + left;
+            let start = end - plan[at].secs();
+            let done = (0..at).map(|i| Done { start: start - 3000.0 * (at - i) as f64, worked: 60.0 }).collect();
+            Session { done, start, end, seen: now }
+        });
+        Self { plan, session, saved: now_far() }
+    }
+}
+
+#[cfg(test)]
+fn now_far() -> f64 {
+    f64::MAX
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_tasks() {
+        let read = |s: &str| parse_task(s).map(|t| (t.title, t.minutes, t.link, t.rest));
+        let s = String::from;
+        assert_eq!(read("Matematik videosu 40"), Some((s("Matematik videosu"), 40, s(""), false)));
+        assert_eq!(read("Türkçe paragraf 45 dk"), Some((s("Türkçe paragraf"), 45, s(""), false)));
+        assert_eq!(read("Geometri 30dk https://a.b/c?x=1"), Some((s("Geometri"), 30, s("https://a.b/c?x=1"), false)));
+        assert_eq!(read("Mola 10"), Some((s("Mola"), 10, s(""), true)));
+        assert_eq!(read("Deneme 2"), Some((s("Deneme"), 2, s(""), false)));
+        assert_eq!(read("Tekrar"), Some((s("Tekrar"), 25, s(""), false)));
+        assert_eq!(read("Molalı çalışma 9000"), Some((s("Molalı çalışma 9000"), 25, s(""), false)));
+        assert_eq!((read("  "), read("https://a.b")), (None, None));
+        let x = parse_task("Matematik 2 tekrar 40 https://a.b").unwrap();
+        assert_eq!(parse_task(&x.typed()), Some(x.clone()));
+        assert_eq!(Task::parse(x.line().trim_end_matches('\n')), Some(x));
+    }
+
+    fn day() -> Focus {
+        Focus::sample(&["A 40", "Mola 10", "B 20"], None)
+    }
+
+    #[test]
+    fn times_follow_the_start() {
+        let mut f = day();
+        assert_eq!(f.starts(0.0), [0.0, 2400.0, 3000.0, 4200.0]);
+        assert_eq!(f.totals(), (60, 10));
+        f.start(100.0);
+        assert_eq!((f.current(), f.clock(100.0), f.share(1300.0)), (Some(0), "40:00".into(), 0.5));
+        // İlk görev erken bitti: sonrakiler öne kayar.
+        assert_eq!(f.next(1300.0), Some(Event::Next(0, 1)));
+        assert_eq!(f.starts(1300.0), [100.0, 1300.0, 1900.0, 3100.0]);
+    }
+
+    #[test]
+    fn runs_by_itself_to_the_end() {
+        let mut f = day();
+        f.start(0.0);
+        let mut events = Vec::new();
+        for s in 1..=4300 {
+            events.extend(f.tick(s as f64).map(|e| (s, e)));
+        }
+        assert_eq!(events, [(2400, Event::Next(0, 1)), (3000, Event::Next(1, 2)), (4200, Event::Finished)]);
+        assert!(!f.on());
+    }
+
+    #[test]
+    fn time_away_does_not_count() {
+        let mut f = day();
+        f.start(0.0);
+        assert_eq!(f.tick(50.0), None);
+        // Kısa kopukluk (bar yeniden açıldı) sayılır, uzun olan sayılmaz.
+        let saved = Session::parse(&f.session.as_ref().unwrap().text()).unwrap();
+        f.session = Some(saved);
+        f.tick(100.0);
+        assert_eq!(f.left(100.0), 2300.0);
+        assert_eq!(f.tick(8000.0), None);
+        assert_eq!(f.left(8000.0), 2300.0);
+        f.tick(5000.0);
+        assert_eq!(f.left(5000.0), 2300.0);
+        assert!(Session::parse("1 2\n").is_none() && Session::parse("").is_none());
+    }
+
+    #[test]
+    fn started_tasks_are_locked() {
+        let mut f = Focus::sample(&["A 40", "B 10", "C 20", "D 5"], Some((1, 0.0, 300.0)));
+        let names = |f: &Focus| f.plan.iter().map(|t| t.title.as_str()).collect::<String>();
+        assert_eq!([0, 1, 2, 3, 4].map(|i| f.free(i)), [false, false, true, true, false]);
+        f.move_by(3, -1);
+        f.move_by(2, -1);
+        f.remove(0);
+        assert_eq!(names(&f), "ABDC");
+        f.move_by(0, -1);
+        f.put(Some(2), parse_task("E 9").unwrap());
+        f.put(Some(1), parse_task("F 9").unwrap());
+        assert_eq!(names(&f), "ABECF");
+    }
+}
