@@ -1,0 +1,55 @@
+<div align="center">
+
+# PCBar
+
+**Ekranının üstünde ince bir çizgi. Üstüne gel, müziğin çıksın. Tıkla, gerisi açılsın.**
+
+[English](README.md) · [İndir](../../releases/latest) · [MIT lisansı](LICENSE)
+
+![Panel](docs/panel-tr.png)
+
+</div>
+
+Rust ile yazılmış tek bir küçük `.exe`. Kurulum yok, hesap yok. Çizgi
+halindeyken ölçülebilir bir işlemci yükü yok.
+
+## Neler yapar
+
+| | |
+|---|---|
+| **Müzik** | Kapak, şarkı adı, sarma. Ses çubuğu *yalnızca* çalan uygulamayı kısar. Kapağı kaydırınca oynatıcı değişir. |
+| **Ses karıştırıcı** | Her uygulamanın kendi ses çubuğu ve susturma düğmesi. |
+| **Uygulamalar** | En çok bellek kullananlar; kapatma ve yeniden açma düğmesiyle. |
+| **Masaüstleri** | Hangisinde ne açık. Tıkla git, ya da pencereyi başka masaüstüne sürükle; ekranın yerinde kalır. |
+| **Arama** (Alt+Boşluk) | Disklerindeki bütün dosyalar, milisaniyeler içinde. Uygulamalar, ayarlar ve açık pencereler de. |
+| **Piller** | Kablosuz mouse, kulaklık, kumanda ve dizüstü. Biri azalınca çizgi turuncu olur. |
+| **Ekran süresi** | Bugün ve son 7 gün, önde ve arkada. |
+| **Dosya rafı** | Dosyayı çizgiye bırak, başka yerde geri al. |
+| **Blender** | Render sürerken çizgi dolar, bitince haber verir. |
+| **Görünüm** | Dört tema, altı renk ve sesle oynayan arka planlar. |
+
+## Kurulum
+
+1. [Son sürümden](../../releases/latest) `PCBar.exe` dosyasını indir.
+2. Kendine ait bir klasöre koy. Ayarlarını yanında tutar.
+3. Aç. İmzalı olmadığı için Windows uyarabilir: **Ek bilgi**, sonra **Yine de çalıştır**.
+
+Windows'la başlatmak veya kapatmak için bara sağ tıkla. Kaldırmak için
+*Windows açılınca başlat* ve *Blender takibi* seçeneklerini kapat, bardan çık,
+klasörü sil.
+
+Windows 11 (x64) için yapıldı. Windows 10'da da çalışacak şekilde yazıldı ama
+henüz denenmedi.
+
+## Hangi cihazın pilini gösterir?
+
+Pilin şarjlı ya da kalem pil olması fark etmez; cihazın pil seviyesini
+bildirmesi gerekir. Gerçek cihazda denenen yalnızca **Glorious Model O
+Wireless**. Logitech, Razer, Xbox kumandaları ve dizüstüler belgelere göre
+yazıldı, [denersen haber ver](../../issues). Pilini hiç bildirmeyen ucuz alıcılı
+cihazları hiçbir uygulama gösteremez.
+
+## Gizlilik
+
+PCBar internete çıkmaz. Ayarlar, arama için dosya adları, ekran süresi, raf ve
+son açtıkların yalnızca kendi klasöründe durur.

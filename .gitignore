@@ -1,0 +1,14 @@
+/target
+/PCBar.exe
+
+# Uygulamanın yanında tuttuğu kişisel kayıtlar. Asla paylaşılmamalı.
+/ayarlar.txt
+/dizin.bin
+/dizin.yeni
+/ekran-suresi.txt
+/ekran-suresi.yeni
+/raf.txt
+/son-acilan.txt
+/cokme.txt
+/blender/durum/
+.yazma-*

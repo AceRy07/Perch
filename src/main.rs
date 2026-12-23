@@ -1,0 +1,1500 @@
+//! PCBar: ekranın üst ortasında duran ince çizgi. Üstüne gelince şerit,
+//! tıklayınca panel olur.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod battery;
+mod blender;
+mod cover;
+mod desks;
+mod devices;
+#[cfg(feature = "nobetci")]
+mod guard;
+mod index;
+mod keeper;
+mod lang;
+mod logic;
+mod media;
+mod render;
+mod search;
+mod settings;
+mod shelf;
+#[cfg(test)]
+mod stress;
+mod system;
+mod usage;
+mod volume;
+
+use logic::*;
+use media::Cmd;
+use render::{Action, Carry, Hit, Renderer, View};
+use search::{Item, Kind, Results};
+use shelf::Shelf;
+use std::cell::RefCell;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use system::Snapshot;
+use volume::{Level, Volume};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::{CF_UNICODETEXT, IDropTarget, OleInitialize, RegisterDragDrop, RevokeDragDrop};
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, TerminateProcess};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, HSTRING, Result, w};
+
+#[cfg(feature = "nobetci")]
+#[global_allocator]
+static GUARD: guard::Guard = guard::Guard;
+
+const WM_TRACK: u32 = WM_APP + 1;
+const WM_FOREGROUND: u32 = WM_APP + 2;
+const WM_SYSTEM: u32 = WM_APP + 3;
+const WM_BATTERY: u32 = WM_APP + 4;
+const WM_SEARCH: u32 = WM_APP + 5;
+const WM_DRAGOUT: u32 = WM_APP + 6;
+const WM_RENDER: u32 = WM_APP + 7;
+
+const T_DWELL: usize = 1;
+const T_POINTER: usize = 2;
+const T_SECOND: usize = 3;
+const T_WAVE: usize = 4;
+
+const DWELL_MS: u32 = 120;
+const POINTER_MS: u32 = 50;
+/// Dalganın kare aralığı. 240 Hz'e gerek yok, akıcı görünmesi yeterli.
+const WAVE_MS: u32 = 31;
+/// Fare şeritten çıktıktan sonra kapanmadan önce beklenen yoklama sayısı.
+const LEAVE_TICKS: u32 = 5;
+const ANIM_SECS: f32 = 0.18;
+const HOTKEY_ESC: i32 = 1;
+const HOTKEY_SEARCH: i32 = 2;
+/// Tıklama ile sürüklemeyi ayıran mesafe.
+const DRAG_FROM: f32 = 7.0;
+/// Oynatıcı değiştirmek için gereken kaydırma.
+const SWIPE_FROM: f32 = 45.0;
+/// Kurulu ama henüz açılmamış Spotify, listede bu kimlikle durur.
+const SPOTIFY: &str = "spotify:";
+/// Kapatma onayı bu süre içinde verilmezse geri alınır.
+const CONFIRM_FOR: Duration = Duration::from_secs(4);
+/// Açılan Spotify bu süre içinde hazır olmazsa beklemekten vazgeçilir.
+const LAUNCH_FOR: Duration = Duration::from_secs(40);
+/// Render haberi şeritte bu kadar kalır.
+const NOTICE_FOR: Duration = Duration::from_secs(8);
+const MENU_QUIT: usize = 1;
+const MENU_AUTOSTART: usize = 2;
+
+struct Anim {
+    from: Shape,
+    start: Instant,
+}
+
+struct App {
+    hwnd: HWND,
+    renderer: Renderer,
+    monitor: HMONITOR,
+    mon_rect: RECT,
+    mode: Mode,
+    shape: Shape,
+    anim: Option<Anim>,
+    hits: Vec<Hit>,
+    hover: Option<Action>,
+    pressed: Option<Action>,
+    seek_preview: Option<f64>,
+    outside: u32,
+    hidden: bool,
+    track: Option<Track>,
+    players: Vec<Player>,
+    shown: Option<String>,
+    /// Spotify kurulu mu; açık değilken de listede sunulur.
+    has_spotify: bool,
+    /// Spotify bardan açıldıysa ne zaman.
+    launched: Option<Instant>,
+    was_playing: bool,
+    shared: Arc<Mutex<Media>>,
+    media: Sender<Cmd>,
+    volume: Option<Volume>,
+    level: Level,
+    theme: Theme,
+    phase: f32,
+    energy: f32,
+    wave_at: Option<Instant>,
+    system: Snapshot,
+    system_shared: Arc<Mutex<Option<Snapshot>>>,
+    system_tx: Sender<system::Cmd>,
+    confirm: Option<(u64, Instant)>,
+    rows: usize,
+    scrolls: [usize; 5],
+    blender_on: Option<bool>,
+    autostart: bool,
+    ticks: u32,
+    /// Dalga için çizilen kare sayısı.
+    frames: u32,
+    batteries: Vec<Battery>,
+    batteries_shared: Arc<Mutex<Vec<Battery>>>,
+    battery_tx: Sender<()>,
+    tab: Tab,
+    skin: Skin,
+    paper: [f32; 3],
+    down: (f32, f32),
+    swipe: f32,
+    swiped_at: Instant,
+    /// Sürüklenen pencere ve farenin yeri.
+    carry: Option<(system::Win, (f32, f32))>,
+    query: String,
+    items: Vec<Item>,
+    results: Results,
+    results_shared: Arc<Mutex<Results>>,
+    search_tx: Sender<search::Cmd>,
+    selected: usize,
+    scroll: usize,
+    hotkey: bool,
+    /// Arama açılmadan önce kullanılan pencere; Esc ile ona dönülür.
+    back_to: HWND,
+    usage: Arc<Mutex<usage::Log>>,
+    week: bool,
+    shelf: Shelf,
+    moving: bool,
+    drop_over: bool,
+    effect: Effect,
+    tones: [[f32; 3]; 2],
+    tones_to: [[f32; 3]; 2],
+    levels: [f32; LEVELS],
+    loud: f32,
+    render: blender::Status,
+    render_shared: Arc<Mutex<Vec<blender::Status>>>,
+    /// Haber ve ne zamandan beri göründüğü; tam ekran açıkken bekler.
+    notice: Option<(String, Option<Instant>)>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Windows, biz bir çağrının ortasındayken de mesaj gönderebilir; o durumda atlarız.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+fn now() -> i64 {
+    let t = unsafe { GetSystemTimeAsFileTime() };
+    ((t.dwHighDateTime as i64) << 32) | t.dwLowDateTime as i64
+}
+
+fn animations_enabled() -> bool {
+    let mut on = BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    on.as_bool()
+}
+
+fn primary_monitor() -> (HMONITOR, RECT, f32) {
+    unsafe {
+        let m = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(m, &mut info);
+        let (mut x, mut y) = (96, 96);
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        (m, info.rcMonitor, x as f32 / 96.0)
+    }
+}
+
+impl App {
+    fn redraw(&mut self) {
+        self.paint(false);
+    }
+
+    fn paint(&mut self, music_only: bool) {
+        let fade = match &self.anim {
+            Some(a) => ((a.start.elapsed().as_secs_f32() / ANIM_SECS - 0.35) / 0.65).clamp(0.0, 1.0),
+            None => 1.0,
+        };
+        let pos = self.seek_preview.or(self.track.as_ref().map(|t| t.position_at(now()))).unwrap_or(0.0);
+        let usage = self.usage.lock().unwrap();
+        let view = View {
+            shape: self.shape,
+            mode: self.mode,
+            fade,
+            track: self.track.as_ref(),
+            pos,
+            volume: self.level,
+            hover: self.hover,
+            theme: self.theme,
+            phase: self.phase,
+            energy: self.energy,
+            system: &self.system,
+            confirm: self.confirm.map(|c| c.0),
+            rows: self.rows,
+            scrolls: self.scrolls,
+            blender_on: self.blender_on,
+            autostart: self.autostart,
+            batteries: &self.batteries,
+            tab: self.tab,
+            skin: self.skin,
+            paper: self.paper,
+            players: &self.players,
+            shown: self.shown.as_deref(),
+            swipe: self.swipe,
+            carry: self.carry.as_ref().map(|(win, at)| Carry { win, at: *at, over: self.column_at(at.0, at.1) }),
+            query: &self.query,
+            items: &self.items,
+            results: &self.results,
+            selected: self.selected,
+            scroll: self.scroll,
+            hotkey: self.hotkey,
+            usage: &usage,
+            today: usage::today(),
+            week: self.week,
+            shelf: &self.shelf.items,
+            moving: self.moving,
+            drop_over: self.drop_over,
+            effect: self.effect,
+            tones: self.tones,
+            levels: &self.levels,
+            render: self.render.job.as_ref(),
+            now: blender::now(),
+            notice: self.notice.as_ref().filter(|n| n.1.is_some()).map(|n| n.0.as_str()),
+        };
+        if music_only {
+            if let Ok(whole) = self.renderer.animate(&view, self.frames) {
+                let _ = self.renderer.present(self.hwnd, !whole);
+            }
+        } else if let Ok(hits) = self.renderer.draw(&view) {
+            self.hits = hits;
+            let _ = self.renderer.present(self.hwnd, false);
+        }
+    }
+
+    /// Animasyonun bir karesi.
+    fn frame(&mut self) {
+        let Some(a) = &self.anim else { return };
+        let t = a.start.elapsed().as_secs_f32() / ANIM_SECS;
+        self.shape = Shape::lerp(a.from, self.mode.shape(self.rows), ease_out(t));
+        if t >= 1.0 {
+            self.anim = None;
+        }
+        self.step_wave();
+        self.redraw();
+    }
+
+    /// Dalga yalnızca bar açıkken ve müzik çalarken zamanlayıcı kullanır.
+    fn update_wave(&mut self) {
+        let playing = self.track.as_ref().is_some_and(|t| t.playing);
+        let seen = self.mode == Mode::Strip || (self.mode == Mode::Panel && self.tab == Tab::Home);
+        let run = seen && animations_enabled() && (playing || self.energy > 0.01);
+        if run == self.wave_at.is_some() {
+            return;
+        }
+        unsafe {
+            if run {
+                self.wave_at = Some(Instant::now());
+                SetTimer(Some(self.hwnd), T_WAVE, WAVE_MS, None);
+            } else {
+                self.wave_at = None;
+                self.energy = 0.0;
+                self.levels = [0.0; LEVELS];
+                self.tones = self.tones_to;
+                let _ = KillTimer(Some(self.hwnd), T_WAVE);
+            }
+        }
+    }
+
+    fn step_wave(&mut self) {
+        let Some(last) = self.wave_at else { return };
+        // Bilgisayar takılırsa dalga sıçramasın.
+        let dt = last.elapsed().as_secs_f32().min(0.1);
+        self.wave_at = Some(Instant::now());
+        let target = if self.track.as_ref().is_some_and(|t| t.playing) {
+            // Alt sınır: sessiz geçişlerde de çaldığı belli olsun.
+            let peak = self.volume.as_ref().map_or(0.0, |v| v.peak());
+            0.18 + 0.82 * relative_level(peak, &mut self.loud, dt)
+        } else {
+            0.0
+        };
+        self.energy = smooth_level(self.energy, target, dt);
+        self.frames = self.frames.wrapping_add(1);
+        self.levels.rotate_right(1);
+        self.levels[0] = self.energy;
+        for (now, to) in self.tones.iter_mut().flatten().zip(self.tones_to.iter().flatten()) {
+            *now += (to - *now) * (dt * 2.5).min(1.0);
+        }
+        self.phase = (self.phase + dt * 4.5) % (std::f32::consts::TAU * 1000.0);
+        self.update_wave();
+    }
+
+    fn go(&mut self, mode: Mode) {
+        if mode == self.mode {
+            return;
+        }
+        unsafe {
+            if mode == Mode::Panel {
+                let _ = RegisterHotKey(Some(self.hwnd), HOTKEY_ESC, HOT_KEY_MODIFIERS(0), VK_ESCAPE.0 as u32);
+            } else if self.mode == Mode::Panel {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ESC);
+            }
+            if mode == Mode::Line {
+                let _ = KillTimer(Some(self.hwnd), T_POINTER);
+                self.volume = None;
+                self.pressed = None;
+                self.seek_preview = None;
+            } else {
+                SetTimer(Some(self.hwnd), T_POINTER, POINTER_MS, None);
+            }
+        }
+        if self.mode == Mode::Line {
+            self.renderer.drop_backdrop();
+            let mut r = RECT::default();
+            if self.skin == Skin::Glass && unsafe { GetWindowRect(self.hwnd, &mut r) }.is_ok() {
+                self.renderer.capture_backdrop(r.left, r.top);
+            }
+        }
+        if self.mode == Mode::Panel {
+            self.leave_search();
+            self.tab = Tab::Home;
+        }
+        self.carry = None;
+        self.swipe = 0.0;
+        self.mode = mode;
+        self.hover = None;
+        self.outside = 0;
+        self.confirm = None;
+        self.scrolls = [0; 5];
+        if mode != Mode::Line {
+            // Şeritteyken iste ki panel açılınca liste hazır olsun.
+            let _ = self.system_tx.send(system::Cmd::Refresh);
+            let _ = self.battery_tx.send(());
+            // Kulaklık takılıp çıkarılmış olabilir, her açılışta yeniden bağlan.
+            self.volume = Volume::open().ok();
+            self.read_volume();
+        }
+        self.update_wave();
+        self.morph();
+    }
+
+    fn set_tab(&mut self, tab: Tab) {
+        if self.mode != Mode::Panel {
+            self.go(Mode::Panel);
+        }
+        if self.tab == tab {
+            return;
+        }
+        self.leave_search();
+        self.tab = tab;
+        self.hover = None;
+        match tab {
+            Tab::Search => {
+                self.query.clear();
+                self.items.clear();
+                self.results = Results::default();
+                (self.selected, self.scroll) = (0, 0);
+                let _ = self.search_tx.send(search::Cmd::Open);
+                // Yazabilmek için klavye bara geçer; kapanınca eski pencereye döner.
+                unsafe {
+                    self.back_to = GetForegroundWindow();
+                    let _ = SetForegroundWindow(self.hwnd);
+                    let _ = SetFocus(Some(self.hwnd));
+                }
+            }
+            Tab::Shelf if self.shelf.forget_missing() => self.shelf.save(),
+            Tab::Look => {
+                self.blender_on = blender::available().then(blender::installed);
+                self.autostart = starts_with_windows();
+            }
+            _ => {}
+        }
+        self.update_wave();
+        if self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    fn leave_search(&mut self) {
+        if self.tab != Tab::Search {
+            return;
+        }
+        let _ = self.search_tx.send(search::Cmd::Close);
+        unsafe {
+            if GetForegroundWindow() == self.hwnd && !self.back_to.is_invalid() {
+                let _ = SetForegroundWindow(self.back_to);
+            }
+        }
+        self.back_to = HWND::default();
+    }
+
+    fn on_results(&mut self) {
+        let new = self.results_shared.lock().unwrap().clone();
+        if self.tab != Tab::Search || new.query != self.query {
+            return;
+        }
+        self.items = search::windows_matching(&self.system.desktops, &self.query);
+        self.items.extend(new.items.iter().cloned());
+        self.results = new;
+        (self.selected, self.scroll) = (0, 0);
+        if self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    fn on_char(&mut self, c: u32) {
+        if self.tab != Tab::Search {
+            return;
+        }
+        const BACKSPACE: u32 = 8;
+        const PASTE: u32 = 22;
+        const CTRL_BACKSPACE: u32 = 127;
+        match c {
+            BACKSPACE => drop(self.query.pop()),
+            CTRL_BACKSPACE => {
+                let kept = self.query.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                self.query.truncate(kept);
+            }
+            PASTE => self.query.push_str(clipboard_text(self.hwnd).lines().next().unwrap_or("").trim()),
+            _ => match char::from_u32(c).filter(|c| !c.is_control()) {
+                Some(c) => self.query.push(c),
+                None => return,
+            },
+        }
+        self.query = self.query.chars().take(200).collect();
+        let _ = self.search_tx.send(search::Cmd::Query(self.query.clone()));
+        self.redraw();
+    }
+
+    fn on_key(&mut self, key: VIRTUAL_KEY) {
+        if self.tab != Tab::Search || self.items.is_empty() {
+            return;
+        }
+        match key {
+            VK_DOWN => self.selected = (self.selected + 1).min(self.items.len() - 1),
+            VK_UP => self.selected = self.selected.saturating_sub(1),
+            VK_RETURN => {
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                return self.open_result(self.selected, ctrl);
+            }
+            _ => return,
+        }
+        let rows = result_rows(self.rows);
+        self.scroll = self.scroll.clamp((self.selected + 1).saturating_sub(rows), self.selected);
+        self.redraw();
+    }
+
+    fn open_result(&mut self, i: usize, folder: bool) {
+        let Some(item) = self.items.get(i).cloned() else { return };
+        // Açılan şey öne geçecek, eski pencereye dönülmesin.
+        self.back_to = HWND::default();
+        match item.kind {
+            Kind::Window(hwnd) => go_to_window(HWND(hwnd as *mut _)),
+            _ => drop(self.search_tx.send(search::Cmd::Launch { item, folder })),
+        }
+        self.go(Mode::Line);
+    }
+
+    fn on_media(&mut self) {
+        let new = self.shared.lock().unwrap().clone();
+        let offered = self.shown.as_deref() == Some(SPOTIFY);
+        self.players = new.players;
+        let running = self.players.iter().find(|p| p.name.eq_ignore_ascii_case("spotify")).map(|p| p.id.clone());
+        if self.has_spotify && running.is_none() {
+            self.players.push(Player { id: SPOTIFY.into(), name: "Spotify".into(), playing: false });
+        }
+        let playing = new.track.as_ref().is_some_and(|t| t.playing);
+        let started = playing && !std::mem::replace(&mut self.was_playing, playing);
+        match running {
+            // Bardan açılan Spotify hazır: onu göster ve çal.
+            Some(id) if offered || self.launched.is_some() => {
+                if self.launched.is_some() && self.players.iter().any(|p| p.id == id && p.playing) {
+                    self.launched = None;
+                } else if offered {
+                    let _ = self.media.send(Cmd::Show(id));
+                    self.play_launched();
+                }
+            }
+            // Seçim, başka bir şey yeni çalmaya başlayana kadar durur. Hiçbir
+            // oynatıcı yoksa da boş ekran yerine Spotify önerilir.
+            None if self.has_spotify && ((offered && !started) || new.track.is_none()) => return self.offer_spotify(),
+            _ => {}
+        }
+        self.track = new.track;
+        self.shown = new.shown;
+        self.read_tones();
+        self.update_wave();
+        if self.mode != Mode::Line && self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    /// Yeni açılan Spotify ilk komutu kaçırabilir; çalana kadar saniyede bir denenir.
+    fn play_launched(&mut self) {
+        let Some(at) = self.launched else { return };
+        if at.elapsed() > LAUNCH_FOR {
+            self.launched = None;
+            if self.shown.as_deref() == Some(SPOTIFY) {
+                self.offer_spotify();
+            }
+        } else if self.players.iter().any(|p| p.id != SPOTIFY && p.name.eq_ignore_ascii_case("spotify")) {
+            let _ = self.media.send(Cmd::Play);
+        }
+    }
+
+    fn offer_spotify(&mut self) {
+        self.shown = Some(SPOTIFY.into());
+        self.track = Some(Track {
+            title: if self.launched.is_some() { lang::t("Spotify açılıyor…") } else { lang::t("Spotify kapalı") }.into(),
+            artist: if self.launched.is_some() {
+                lang::t("Birkaç saniye sürebilir")
+            } else {
+                lang::t("Oynat'a basınca açılır")
+            }.into(),
+            source: "Spotify".into(),
+            ..Default::default()
+        });
+        self.update_wave();
+        self.redraw();
+    }
+
+    fn show_player(&mut self, i: usize) {
+        let Some(p) = self.players.get(i) else { return };
+        if p.id == SPOTIFY {
+            return self.offer_spotify();
+        }
+        let id = p.id.clone();
+        // Aynı oynatıcı yeniden seçilirse yeni bilgi gelmez, eldekini kullan.
+        let _ = self.media.send(Cmd::Show(id.clone()));
+        let known = self.shared.lock().unwrap().clone();
+        if known.shown.as_ref() == Some(&id) {
+            (self.track, self.shown) = (known.track, known.shown);
+        }
+        self.redraw();
+    }
+
+    fn step_player(&mut self, step: i32) {
+        let n = self.players.len() as i32;
+        if n < 2 {
+            return;
+        }
+        let at = self.players.iter().position(|p| Some(&p.id) == self.shown.as_ref()).unwrap_or(0) as i32;
+        self.show_player((at + step).rem_euclid(n) as usize);
+    }
+
+    /// Verilen noktadaki masaüstü sütunu.
+    fn column_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.hits.iter().find_map(|h| match h.action {
+            Action::Desktop(i) => {
+                let a = h.area;
+                (x >= a.x && x < a.x + a.w && y >= a.y && y < self.shape.y + self.shape.h - 36.0).then_some(i)
+            }
+            _ => None,
+        })
+    }
+
+    fn drop_window(&mut self, win: &system::Win, x: f32, y: f32) {
+        let Some(to) = self.column_at(x, y) else { return };
+        let list = &mut self.system.desktops;
+        let Some(from) = list.iter().position(|d| d.windows.iter().any(|w| w.hwnd == win.hwnd)) else { return };
+        if from == to || to >= list.len() {
+            return;
+        }
+        // Beklemeden yerini değiştir; Windows'un cevabı listeyi zaten yeniler.
+        list[from].windows.retain(|w| w.hwnd != win.hwnd);
+        list[to].windows.push(win.clone());
+        let _ = self.system_tx.send(system::Cmd::Move(win.hwnd, list[to].id));
+    }
+
+    fn on_drop(&mut self, e: shelf::Event) {
+        match e {
+            shelf::Event::Over => {
+                self.drop_over = true;
+                self.set_tab(Tab::Shelf);
+            }
+            shelf::Event::Left => self.drop_over = false,
+            shelf::Event::Dropped(paths) => {
+                self.drop_over = false;
+                self.shelf.add(paths);
+                self.shelf.save();
+            }
+        }
+        if self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    /// Bulunduğu şekilden olması gereken şekle geçer.
+    fn morph(&mut self) {
+        if animations_enabled() {
+            self.anim = Some(Anim { from: self.shape, start: Instant::now() });
+        } else {
+            self.anim = None;
+            self.shape = self.mode.shape(self.rows);
+            self.redraw();
+        }
+    }
+
+    fn on_system(&mut self) {
+        let Some(mut new) = self.system_shared.lock().unwrap().take() else { return };
+        // Çubuk sürüklenirken eski ses değeri topuzu geri çekmesin.
+        if matches!(self.pressed, Some(Action::MixVolume(_) | Action::SongVolume(_))) {
+            new.mixer = std::mem::take(&mut self.system.mixer);
+        }
+        self.system = new;
+        if self.mode != Mode::Panel {
+            return;
+        }
+        if self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    fn set_mix(&mut self, key: u64, value: f32) {
+        let value = value.clamp(0.0, 1.0);
+        if let Some(m) = self.system.mixer.iter_mut().find(|m| m.key == key) {
+            (m.value, m.muted) = (value, false);
+            let _ = self.system_tx.send(system::Cmd::MixSet(key, value));
+        }
+        self.redraw();
+    }
+
+    fn close_app(&mut self, key: u64) {
+        let Some(a) = self.system.apps.iter().find(|a| a.key == key) else { return };
+        let force = !a.windowed;
+        if self.confirm.take().is_some_and(|c| c.0 == key) {
+            let _ = self.system_tx.send(system::Cmd::Close { key, force });
+        } else {
+            self.confirm = Some((key, Instant::now()));
+        }
+    }
+
+    /// Fare uygulamaların veya bir masaüstünün üstündeyse o listeyi kaydırır.
+    fn scroll_list(&mut self, steps: f32, (x, y): (f32, f32)) -> bool {
+        // Uygulamalar ve masaüstleri ayırıcı çizginin altındadır.
+        if self.mode != Mode::Panel || y < self.shape.y + 176.0 {
+            return false;
+        }
+        let closed = self.system.apps.iter().filter(|a| a.closed).count();
+        let (list, len, rows) = match self.column_at(x, y) {
+            Some(i) => (i + 1, self.system.desktops.get(i).map_or(0, |d| d.windows.len()), self.rows),
+            None if x < 304.0 => (0, self.system.apps.len() - closed, self.rows.saturating_sub(closed)),
+            None => return false,
+        };
+        let last = last_scroll(len, rows) as i32;
+        let at = self.scrolls[list].min(last as usize) as i32;
+        self.scrolls[list] = (at - steps.signum() as i32 * 2).clamp(0, last) as usize;
+        self.redraw();
+        true
+    }
+
+    fn on_wheel(&mut self, steps: f32, at: (f32, f32)) {
+        if self.mode == Mode::Panel && self.tab == Tab::Search {
+            let most = self.items.len().saturating_sub(result_rows(self.rows)) as i32;
+            self.scroll = (self.scroll as i32 - steps.signum() as i32 * 2).clamp(0, most) as usize;
+            return self.redraw();
+        }
+        if self.mode == Mode::Panel && self.tab != Tab::Home {
+            return;
+        }
+        if self.scroll_list(steps, at) {
+            return;
+        }
+        match self.hover {
+            Some(Action::Swipe | Action::Player(_)) => {
+                // Hızlı çevirince oynatıcılar uçup gitmesin.
+                if self.swiped_at.elapsed() > Duration::from_millis(250) {
+                    self.swiped_at = Instant::now();
+                    self.step_player(if steps > 0.0 { -1 } else { 1 });
+                }
+            }
+            Some(Action::MixVolume(key) | Action::MixMute(key)) => {
+                if let Some(m) = self.system.mixer.iter().find(|m| m.key == key) {
+                    self.set_mix(key, m.value + steps * 0.02);
+                }
+            }
+            Some(Action::Volume | Action::Mute) => self.set_volume(self.level.value + steps * 0.02),
+            // Boş yerde tekerlek çalan uygulamayı kısar, bilgisayarın geneline dokunmaz.
+            _ => {
+                if let Some((key, v)) = song_mix(&self.system.mixer, self.track.as_ref()).map(|m| (m.key, m.value)) {
+                    self.set_mix(key, v + steps * 0.02);
+                }
+            }
+        }
+    }
+
+    fn read_volume(&mut self) {
+        if let Some(l) = self.volume.as_ref().and_then(|v| v.level().ok()) {
+            self.level = l;
+        }
+    }
+
+    fn set_volume(&mut self, value: f32) {
+        if let Some(v) = &self.volume {
+            let _ = v.set(value);
+        }
+        self.read_volume();
+        self.redraw();
+    }
+
+    /// Farenin yeri, ölçeksiz ve pencereye göre.
+    fn pointer(&self) -> (f32, f32) {
+        let mut p = POINT::default();
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+            let _ = GetWindowRect(self.hwnd, &mut r);
+        }
+        ((p.x - r.left) as f32 / self.renderer.scale, (p.y - r.top) as f32 / self.renderer.scale)
+    }
+
+    fn pointer_inside(&self) -> bool {
+        let (x, y) = self.pointer();
+        self.shape.contains(x, y)
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hits.iter().rev().find(|h| h.area.contains(x, y)).copied()
+    }
+
+    fn drag(&mut self, x: f32, y: f32) {
+        let far = (x - self.down.0).abs().max((y - self.down.1).abs()) > DRAG_FROM;
+        match self.pressed {
+            Some(Action::Swipe) => {
+                self.swipe = x - self.down.0;
+                return self.paint(true);
+            }
+            Some(Action::Go(hwnd)) if far || self.carry.is_some() => {
+                let win = self.system.desktops.iter().flat_map(|d| &d.windows).find(|w| w.hwnd == hwnd);
+                self.carry = win.map(|w| (w.clone(), (x, y)));
+                return self.redraw();
+            }
+            Some(a @ (Action::ShelfItem(_) | Action::ShelfAll)) if far => {
+                self.pressed = None;
+                let i = if let Action::ShelfItem(i) = a { i } else { usize::MAX };
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let _ = PostMessageW(Some(self.hwnd), WM_DRAGOUT, WPARAM(i), LPARAM(0));
+                }
+                return;
+            }
+            _ => {}
+        }
+        let Some(h) = self.hits.iter().find(|h| Some(h.action) == self.pressed).copied() else { return };
+        match h.action {
+            Action::Volume => self.set_volume(h.track.fraction(x)),
+            Action::MixVolume(key) | Action::SongVolume(key) => self.set_mix(key, h.track.fraction(x)),
+            Action::Seek => {
+                let dur = self.track.as_ref().map_or(0.0, |t| t.dur);
+                self.seek_preview = Some(h.track.fraction(x) as f64 * dur);
+                self.redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_move(&mut self, x: f32, y: f32) {
+        if self.mode == Mode::Line {
+            unsafe { SetTimer(Some(self.hwnd), T_DWELL, DWELL_MS, None) };
+            return;
+        }
+        if self.pressed.is_some() {
+            return self.drag(x, y);
+        }
+        let hover = self.hit(x, y).map(|h| h.action);
+        if hover != self.hover {
+            self.hover = hover;
+            self.redraw();
+        }
+    }
+
+    fn on_down(&mut self, x: f32, y: f32) {
+        self.pressed = self.hit(x, y).map(|h| h.action);
+        if self.pressed.is_some() {
+            unsafe { SetCapture(self.hwnd) };
+            self.down = (x, y);
+            self.drag(x, y);
+        } else if self.mode != Mode::Panel {
+            self.go(Mode::Panel);
+        }
+    }
+
+    fn on_up(&mut self, x: f32, y: f32) {
+        let Some(action) = self.pressed.take() else { return };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if let Some((win, _)) = self.carry.take() {
+            self.drop_window(&win, x, y);
+            return self.redraw();
+        }
+        let swiped = std::mem::take(&mut self.swipe);
+        if action == Action::Swipe && swiped.abs() > SWIPE_FROM {
+            self.step_player(if swiped < 0.0 { 1 } else { -1 });
+            return self.redraw();
+        }
+        let same = self.hit(x, y).map(|h| h.action) == Some(action);
+        match action {
+            Action::Seek => {
+                if let Some(p) = self.seek_preview.take() {
+                    if let Some(t) = &mut self.track {
+                        t.pos = p;
+                        t.updated = now();
+                    }
+                    let _ = self.media.send(Cmd::Seek(p));
+                }
+            }
+            Action::Volume | Action::MixVolume(_) | Action::SongVolume(_) => {}
+            Action::Color(theme) if same => {
+                self.theme = theme;
+                settings::save(theme, self.skin, self.effect);
+                self.read_tones();
+            }
+            _ if !same => {}
+            Action::Color(_) => {}
+            Action::MixMute(key) | Action::SongMute(key) => {
+                if let Some(m) = self.system.mixer.iter_mut().find(|m| m.key == key) {
+                    m.muted = !m.muted;
+                    let _ = self.system_tx.send(system::Cmd::MixMute(key, m.muted));
+                }
+            }
+            Action::Go(hwnd) => {
+                go_to_window(HWND(hwnd as *mut _));
+                return self.go(Mode::Line);
+            }
+            Action::CloseWindow(hwnd) => {
+                system::close_window(hwnd);
+                let _ = self.system_tx.send(system::Cmd::Refresh);
+            }
+            Action::Desktop(i) => {
+                let from = self.system.desktops.iter().position(|d| d.current).unwrap_or(0);
+                switch_desktop(i as i32 - from as i32);
+                return self.go(Mode::Line);
+            }
+            Action::CloseApp(key) => self.close_app(key),
+            Action::OpenApp(key) => drop(self.system_tx.send(system::Cmd::Open(key))),
+            Action::Tab(tab) => self.set_tab(tab),
+            Action::Swipe | Action::ShelfAll => {}
+            Action::Player(i) => self.show_player(i),
+            Action::Result(i) => return self.open_result(i, false),
+            Action::ResultFolder(i) => return self.open_result(i, true),
+            Action::Week(week) => self.week = week,
+            Action::ShelfItem(i) => {
+                if let Some(path) = self.shelf.items.get(i) {
+                    let name = path.rsplit('\\').next().unwrap_or(path).to_string();
+                    let item = Item { kind: Kind::File, name, target: path.clone() };
+                    let _ = self.search_tx.send(search::Cmd::Launch { item, folder: false });
+                    return self.go(Mode::Line);
+                }
+            }
+            Action::ShelfRemove(i) => {
+                if i < self.shelf.items.len() {
+                    self.shelf.items.remove(i);
+                    self.shelf.save();
+                }
+            }
+            Action::ShelfClear => {
+                self.shelf.items.clear();
+                self.shelf.save();
+            }
+            Action::ShelfMove(moving) => self.moving = moving,
+            Action::English(on) => {
+                lang::set_english(on);
+                settings::save(self.theme, self.skin, self.effect);
+                let _ = self.system_tx.send(system::Cmd::Refresh);
+            }
+            Action::BlenderTrack => {
+                blender::install(self.blender_on != Some(true));
+                self.blender_on = blender::available().then(blender::installed);
+            }
+            Action::Autostart => {
+                start_with_windows(!self.autostart);
+                self.autostart = starts_with_windows();
+            }
+            Action::Effect(effect) => {
+                self.effect = effect;
+                settings::save(self.theme, self.skin, effect);
+            }
+            Action::Skin(skin) => {
+                self.skin = skin;
+                settings::save(self.theme, skin, self.effect);
+                self.read_paper();
+                let mut r = RECT::default();
+                if skin == Skin::Glass && unsafe { GetWindowRect(self.hwnd, &mut r) }.is_ok() {
+                    // Barın kendisi görüntüye girmesin diye bir an gizlenir.
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                        let _ = DwmFlush();
+                        self.renderer.capture_backdrop(r.left, r.top);
+                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+            Action::Toggle if self.shown.as_deref() == Some(SPOTIFY) => {
+                search::open(SPOTIFY);
+                self.launched = Some(Instant::now());
+                self.offer_spotify();
+            }
+            Action::Toggle => drop(self.media.send(Cmd::Toggle)),
+            Action::Next => drop(self.media.send(Cmd::Next)),
+            Action::Prev => drop(self.media.send(Cmd::Prev)),
+            Action::Mute => {
+                if let Some(v) = &self.volume {
+                    let _ = v.set_muted(!self.level.muted);
+                }
+                self.read_volume();
+            }
+        }
+        self.redraw();
+    }
+
+    fn read_tones(&mut self) {
+        let c = self.theme.color(0.55);
+        let cover = self.track.as_ref().and_then(|t| t.cover.as_ref());
+        self.tones_to = cover.map_or([calm([c[0], c[1], c[2]]); 2], |c| cover_tones(&c.pixels));
+        // Oynayan bir şey yoksa geçiş de olmaz, rengi hemen al.
+        if self.wave_at.is_none() {
+            self.tones = self.tones_to;
+        }
+    }
+
+    fn on_render(&mut self) {
+        for new in std::mem::take(&mut *self.render_shared.lock().unwrap()) {
+            if let Some(text) = &new.notice {
+                self.notice = Some((text.clone(), None));
+            }
+            self.render = new;
+        }
+        self.show_notice();
+        if self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    /// Haber gelince şerit kendiliğinden açılır, birkaç saniye sonra kapanır.
+    fn show_notice(&mut self) {
+        match &mut self.notice {
+            Some((_, at @ None)) if !self.hidden && self.mode != Mode::Panel => {
+                *at = Some(Instant::now());
+                unsafe {
+                    let _ = MessageBeep(MB_ICONASTERISK);
+                }
+                if self.mode == Mode::Line {
+                    self.go(Mode::Strip);
+                }
+            }
+            Some((_, Some(at))) if at.elapsed() > NOTICE_FOR => {
+                self.notice = None;
+                self.redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn read_paper(&mut self) {
+        if let Ok(c) = cover::wallpaper() {
+            self.paper = main_color(&c.pixels);
+        }
+    }
+
+    /// Bar açıkken fareyi izler: dışarı çıkınca şerit, dışarı tıklayınca panel kapanır.
+    fn on_pointer_tick(&mut self) {
+        let clicked = [VK_LBUTTON, VK_RBUTTON]
+            .iter()
+            .fold(false, |c, k| unsafe { GetAsyncKeyState(k.0 as i32) } != 0 || c);
+        let telling = self.mode == Mode::Strip && self.notice.as_ref().is_some_and(|n| n.1.is_some());
+        if self.pressed.is_some() || telling || self.pointer_inside() {
+            self.outside = 0;
+            return;
+        }
+        if self.hover.take().is_some() {
+            self.redraw();
+        }
+        self.outside += 1;
+        if clicked || (self.mode == Mode::Strip && self.outside >= LEAVE_TICKS) {
+            self.go(Mode::Line);
+        }
+    }
+
+    fn check_fullscreen(&mut self) {
+        let full = unsafe {
+            let fg = GetForegroundWindow();
+            let mut r = RECT::default();
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(fg, &mut class).max(0) as usize;
+            let m = self.mon_rect;
+            !fg.is_invalid()
+                && fg != self.hwnd
+                && MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) == self.monitor
+                && GetWindowRect(fg, &mut r).is_ok()
+                && is_fullscreen(
+                    [r.left, r.top, r.right, r.bottom],
+                    [m.left, m.top, m.right, m.bottom],
+                    GetWindowLongPtrW(fg, GWL_STYLE) as u32,
+                    &String::from_utf16_lossy(&class[..n]),
+                )
+        };
+        if full != self.hidden {
+            self.hidden = full;
+            if full {
+                self.go(Mode::Line);
+            }
+            unsafe {
+                let _ = ShowWindow(self.hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            }
+        }
+    }
+
+    /// Ekran veya ölçek değişince yerini ve çizim boyutunu yeniler.
+    fn place(&mut self) {
+        let (monitor, rect, scale) = primary_monitor();
+        self.monitor = monitor;
+        self.mon_rect = rect;
+        if scale != self.renderer.scale
+            && let Ok(r) = Renderer::new(scale)
+        {
+            self.renderer = r;
+        }
+        let x = (rect.left + rect.right - (WIN_W * scale) as i32) / 2;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, rect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        self.redraw();
+    }
+}
+
+/// Pencereyi öne getirir; başka masaüstündeyse Windows oraya kendisi geçer.
+fn go_to_window(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Masaüstleri arasında Ctrl+Win+ok ile geçer; Windows bunun için açık bir işlev sunmuyor.
+fn switch_desktop(steps: i32) {
+    let arrow = if steps > 0 { VK_RIGHT } else { VK_LEFT };
+    let key = |vk: VIRTUAL_KEY, up: bool| {
+        let extended = if vk == VK_LCONTROL { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_EXTENDEDKEY };
+        let flags = if up { extended | KEYEVENTF_KEYUP } else { extended };
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } } }
+    };
+    if steps == 0 {
+        return;
+    }
+    let mut keys = vec![key(VK_LCONTROL, false), key(VK_LWIN, false)];
+    for _ in 0..steps.abs() {
+        keys.extend([key(arrow, false), key(arrow, true)]);
+    }
+    keys.extend([key(VK_LWIN, true), key(VK_LCONTROL, true)]);
+    unsafe { SendInput(&keys, size_of::<INPUT>() as i32) };
+}
+
+fn point(l: LPARAM) -> (i32, i32) {
+    ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32)
+}
+
+fn clipboard_text(hwnd: HWND) -> String {
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return String::new();
+        }
+        let mut out = String::new();
+        if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+            let memory = HGLOBAL(h.0);
+            let p = GlobalLock(memory).cast::<u16>();
+            if !p.is_null() {
+                out = windows::core::PCWSTR(p).to_string().unwrap_or_default();
+                let _ = GlobalUnlock(memory);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// Sürükleme bitene kadar döner, o yüzden uygulama kilitli değilken çağrılır.
+fn drag_out(hwnd: HWND, i: usize) {
+    let job = with_app(|a| {
+        let one = a.shelf.items.get(i).map(|p| vec![p.clone()]);
+        (one.unwrap_or_else(|| a.shelf.items.clone()), a.moving)
+    });
+    let Some((paths, moving)) = job else { return };
+    let _ = shelf::drag(hwnd, &paths, moving);
+    with_app(|a| {
+        if a.shelf.forget_missing() {
+            a.shelf.save();
+        }
+        a.redraw();
+    });
+}
+
+/// Kaydeder ve hemen çıkar. Müzik, ses ve disk işleri o sırada başka iş
+/// parçacıklarında sürer; parçaları sırayla sökmeye çalışmak onların altından
+/// belleği çeker ve program çökerdi. Kalanı Windows temizler.
+fn quit(hwnd: HWND) -> ! {
+    with_app(|a| drop(usage::save(&a.usage.lock().unwrap())));
+    unsafe {
+        let _ = RevokeDragDrop(hwnd);
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::abort()
+}
+
+/// Kendini Windows'la birlikte açılanlara ekler veya çıkarır.
+fn start_with_windows(on: bool) {
+    let run = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    unsafe {
+        if on {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let line = windows::core::HSTRING::from(format!("\"{}\"", exe.display()));
+            let bytes = (line.len() as u32 + 1) * 2;
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, run, w!("PCBar"), REG_SZ.0, Some(line.as_ptr().cast()), bytes);
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, run, w!("PCBar"));
+        }
+    }
+}
+
+fn starts_with_windows() -> bool {
+    let run = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, run, w!("PCBar"), RRF_RT_ANY, None, None, None) == ERROR_SUCCESS }
+}
+
+fn show_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let auto = starts_with_windows();
+        let check = if auto { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, check, MENU_AUTOSTART, &HSTRING::from(lang::t("Windows açılınca başlat")));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, &HSTRING::from(lang::t("PCBar'ı kapat")));
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(hwnd);
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, None, hwnd, None);
+        let _ = DestroyMenu(menu);
+        match choice.0 as usize {
+            MENU_QUIT => drop(DestroyWindow(hwnd)),
+            MENU_AUTOSTART => start_with_windows(!auto),
+            _ => {}
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = match msg {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => with_app(|a| {
+            let (x, y) = point(lp);
+            let (x, y) = (x as f32 / a.renderer.scale, y as f32 / a.renderer.scale);
+            match msg {
+                WM_MOUSEMOVE => a.on_move(x, y),
+                WM_LBUTTONDOWN => a.on_down(x, y),
+                _ => a.on_up(x, y),
+            }
+        }),
+        WM_RBUTTONUP => {
+            show_menu(hwnd);
+            Some(())
+        }
+        WM_MOUSEWHEEL => with_app(|a| {
+            if a.mode != Mode::Line {
+                let steps = (wp.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
+                // Tekerlek mesajı yeri ekrana göre verir.
+                let mut p = POINT { x: point(lp).0, y: point(lp).1 };
+                unsafe {
+                    let _ = ScreenToClient(hwnd, &mut p);
+                }
+                a.on_wheel(steps, (p.x as f32 / a.renderer.scale, p.y as f32 / a.renderer.scale));
+            }
+        }),
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_CAPTURECHANGED => with_app(|a| {
+            a.pressed = None;
+            a.seek_preview = None;
+            a.swipe = 0.0;
+            a.carry = None;
+        }),
+        WM_HOTKEY => with_app(|a| match wp.0 as i32 {
+            HOTKEY_SEARCH if a.hidden => {}
+            HOTKEY_SEARCH if a.tab != Tab::Search => a.set_tab(Tab::Search),
+            _ => a.go(Mode::Line),
+        }),
+        WM_CHAR => with_app(|a| a.on_char(wp.0 as u32)),
+        WM_KEYDOWN => with_app(|a| a.on_key(VIRTUAL_KEY(wp.0 as u16))),
+        // Alt bırakılınca Windows menü aramasın, sonraki harf kaybolur.
+        WM_SYSKEYUP | WM_SYSCHAR => Some(()),
+        // Arama açıkken başka pencereye geçildi.
+        WM_KILLFOCUS => with_app(|a| {
+            if a.mode == Mode::Panel && a.tab == Tab::Search {
+                a.back_to = HWND::default();
+                a.go(Mode::Line);
+            }
+        }),
+        WM_SEARCH => with_app(App::on_results),
+        WM_RENDER => with_app(App::on_render),
+        WM_DRAGOUT => {
+            drag_out(hwnd, wp.0);
+            Some(())
+        }
+        WM_TIMER => with_app(|a| match wp.0 {
+            T_DWELL => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), T_DWELL);
+                }
+                if a.mode == Mode::Line && a.pointer_inside() {
+                    a.go(Mode::Strip);
+                }
+            }
+            T_POINTER => a.on_pointer_tick(),
+            T_WAVE => {
+                if a.anim.is_none() {
+                    a.step_wave();
+                    let quiet = a.mode == Mode::Panel && a.carry.is_none();
+                    a.paint(quiet);
+                }
+            }
+            T_SECOND => {
+                a.check_fullscreen();
+                a.play_launched();
+                a.show_notice();
+                if a.mode != Mode::Line && a.anim.is_none() {
+                    a.read_volume();
+                    if a.confirm.is_some_and(|c| c.1.elapsed() > CONFIRM_FOR) {
+                        a.confirm = None;
+                    }
+                    a.ticks += 1;
+                    if a.mode == Mode::Panel && a.ticks % 2 == 0 {
+                        let _ = a.system_tx.send(system::Cmd::Refresh);
+                    }
+                    a.redraw();
+                }
+            }
+            _ => {}
+        }),
+        WM_TRACK => with_app(App::on_media),
+        WM_SYSTEM => with_app(App::on_system),
+        WM_BATTERY => with_app(|a| {
+            let new = a.batteries_shared.lock().unwrap().clone();
+            if new != a.batteries {
+                a.batteries = new;
+                if a.anim.is_none() {
+                    a.redraw();
+                }
+            }
+        }),
+        WM_FOREGROUND => with_app(|a| {
+            a.check_fullscreen();
+            unsafe {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
+        }),
+        WM_DISPLAYCHANGE | WM_DPICHANGED => with_app(|a| a.place()),
+        WM_DESTROY => {
+            quit(hwnd)
+        }
+        // Bilgisayar kapanıyor: son dakikaların ekran süresi kaybolmasın.
+        WM_ENDSESSION if wp.0 != 0 => quit(hwnd),
+        _ => None,
+    };
+    match handled {
+        Some(()) => LRESULT(0),
+        None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    with_app(|a| unsafe {
+        let _ = PostMessageW(Some(a.hwnd), WM_FOREGROUND, WPARAM(0), LPARAM(0));
+    });
+}
+
+fn main() -> Result<()> {
+    if !std::env::args().any(|a| a == keeper::BAR) {
+        keeper::run();
+        return Ok(());
+    }
+    #[cfg(feature = "nobetci")]
+    guard::install();
+    unsafe {
+        let _instance = CreateMutexW(None, true, w!("PCBar.TekKopya"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Ok(());
+        }
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        OleInitialize(None)?;
+
+        let class = w!("PCBar");
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: class,
+            ..Default::default()
+        });
+        let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let hwnd =
+            CreateWindowExW(style, class, w!("PCBar"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None)?;
+
+        let shared = Arc::new(Mutex::new(Media::default()));
+        let (slot, target) = (shared.clone(), hwnd.0 as isize);
+        let media = media::start(move |track| {
+            *slot.lock().unwrap() = track;
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_TRACK, WPARAM(0), LPARAM(0));
+        });
+
+        let system_shared = Arc::new(Mutex::new(None));
+        let slot = system_shared.clone();
+        let system_tx = system::start(move |snapshot| {
+            *slot.lock().unwrap() = Some(snapshot);
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_SYSTEM, WPARAM(0), LPARAM(0));
+        });
+
+        let results_shared = Arc::new(Mutex::new(Results::default()));
+        let slot = results_shared.clone();
+        let search_tx = search::start(move |results| {
+            *slot.lock().unwrap() = results;
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_SEARCH, WPARAM(0), LPARAM(0));
+        });
+
+        let render_shared = Arc::new(Mutex::new(Vec::new()));
+        let slot = render_shared.clone();
+        blender::start(move |status| {
+            slot.lock().unwrap().push(status);
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_RENDER, WPARAM(0), LPARAM(0));
+        });
+
+        let batteries_shared = Arc::new(Mutex::new(Vec::new()));
+        let slot = batteries_shared.clone();
+        let battery_tx = battery::start(move |all| {
+            *slot.lock().unwrap() = all;
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_BATTERY, WPARAM(0), LPARAM(0));
+        });
+
+        let (monitor, mon_rect, scale) = primary_monitor();
+        let (theme, skin, effect) = settings::load();
+        let spotify = RegGetValueW(HKEY_CLASSES_ROOT, w!("spotify"), None, RRF_RT_ANY, None, None, None);
+        let search_key = RegisterHotKey(Some(hwnd), HOTKEY_SEARCH, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32);
+        let mut app = App {
+            hwnd,
+            renderer: Renderer::new(scale)?,
+            monitor,
+            mon_rect,
+            mode: Mode::Line,
+            shape: Mode::Line.shape(ROWS),
+            anim: None,
+            hits: Vec::new(),
+            hover: None,
+            pressed: None,
+            seek_preview: None,
+            outside: 0,
+            hidden: false,
+            track: None,
+            players: Vec::new(),
+            shown: None,
+            has_spotify: spotify == ERROR_SUCCESS,
+            launched: None,
+            was_playing: false,
+            shared,
+            media,
+            volume: None,
+            level: Level::default(),
+            theme,
+            phase: 0.0,
+            energy: 0.0,
+            wave_at: None,
+            system: Snapshot::default(),
+            system_shared,
+            system_tx,
+            confirm: None,
+            rows: ROWS,
+            scrolls: [0; 5],
+            blender_on: None,
+            autostart: false,
+            ticks: 0,
+            frames: 0,
+            batteries: Vec::new(),
+            batteries_shared,
+            battery_tx,
+            tab: Tab::Home,
+            skin,
+            paper: [0.3; 3],
+            down: (0.0, 0.0),
+            swipe: 0.0,
+            swiped_at: Instant::now(),
+            carry: None,
+            query: String::new(),
+            items: Vec::new(),
+            results: Results::default(),
+            results_shared,
+            search_tx,
+            selected: 0,
+            scroll: 0,
+            hotkey: search_key.is_ok(),
+            back_to: HWND::default(),
+            usage: usage::start(),
+            week: false,
+            shelf: Shelf::load(),
+            moving: false,
+            drop_over: false,
+            effect,
+            tones: [[0.2; 3]; 2],
+            tones_to: [[0.2; 3]; 2],
+            levels: [0.0; LEVELS],
+            loud: 0.0,
+            render: blender::Status::default(),
+            render_shared,
+            notice: None,
+        };
+        app.read_tones();
+        app.read_paper();
+        app.place();
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let target: IDropTarget = shelf::Target { on: |e| { with_app(|a| a.on_drop(e)); } }.into();
+        RegisterDragDrop(hwnd, &target)?;
+        SetTimer(Some(hwnd), T_SECOND, 1000, None);
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+
+        let mut msg = MSG::default();
+        loop {
+            if with_app(|a| a.anim.is_some()) == Some(true) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return Ok(());
+                    }
+                    let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                }
+                with_app(App::frame);
+                // Ekranın bir sonraki yenilemesini bekle: fazladan kare çizme.
+                let _ = DwmFlush();
+            } else if GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            } else {
+                return Ok(());
+            }
+        }
+    }
+}

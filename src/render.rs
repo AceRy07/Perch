@@ -1,0 +1,1918 @@
+//! Çizim. Direct2D'nin yazılım modu kullanılır: ekran kartı sürücüsünü belleğe
+//! yüklemez, bu boyuttaki bir bar için yeterince hızlıdır.
+
+use crate::blender::Job;
+use crate::cover::{self, Cover};
+use crate::lang::{self, english, percent, t};
+use crate::logic::*;
+use crate::search::{Item, Kind, Results};
+use crate::shelf;
+use crate::system::{AppRow, Snapshot, Win};
+use crate::usage::{self, Log};
+use crate::volume::Level;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::Arc;
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DI_NORMAL, DestroyIcon, DrawIconEx, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect,
+};
+use windows::core::{HSTRING, Interface, PCWSTR, Result, w};
+use windows_numerics::{Matrix3x2, Vector2};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    Toggle,
+    Next,
+    Prev,
+    Mute,
+    Seek,
+    Volume,
+    Color(Theme),
+    /// Şarkıyı çalan uygulamanın sesi.
+    SongVolume(u64),
+    SongMute(u64),
+    /// Ses karıştırıcıda bir uygulama.
+    MixVolume(u64),
+    MixMute(u64),
+    /// Pencereye git / pencereyi kapat.
+    Go(isize),
+    CloseWindow(isize),
+    Desktop(usize),
+    CloseApp(u64),
+    OpenApp(u64),
+    Tab(Tab),
+    /// Kapak ve şarkı adı: yana kaydırınca oynatıcı değişir.
+    Swipe,
+    Player(usize),
+    Result(usize),
+    ResultFolder(usize),
+    Week(bool),
+    ShelfItem(usize),
+    ShelfRemove(usize),
+    ShelfAll,
+    ShelfClear,
+    ShelfMove(bool),
+    Skin(Skin),
+    Effect(Effect),
+    English(bool),
+    /// Blender takip betiğini kur veya kaldır.
+    BlenderTrack,
+    Autostart,
+}
+
+/// Başka masaüstüne taşınmak için tutulan pencere.
+#[derive(Clone, Copy)]
+pub struct Carry<'a> {
+    pub win: &'a Win,
+    pub at: (f32, f32),
+    pub over: Option<usize>,
+}
+
+/// Temanın renkleri.
+#[derive(Clone, Copy)]
+struct Look {
+    bg: [f32; 4],
+    text: [f32; 4],
+    muted: [f32; 4],
+    rail: [f32; 4],
+    faint: [f32; 4],
+    edge: [f32; 4],
+    /// Vurgu renginin parlaklığı; açık zeminde koyulaşır.
+    accent: f32,
+}
+
+impl Look {
+    const DARK: Look = Look {
+        bg: [0.075, 0.075, 0.085, 0.97],
+        text: [0.96, 0.96, 0.97, 1.0],
+        muted: [0.70, 0.70, 0.74, 1.0],
+        rail: [1.0, 1.0, 1.0, 0.18],
+        faint: [1.0, 1.0, 1.0, 0.08],
+        edge: [1.0, 1.0, 1.0, 0.16],
+        accent: 1.0,
+    };
+
+    fn of(skin: Skin, paper: [f32; 3]) -> Self {
+        match skin {
+            Skin::Dark => Self::DARK,
+            Skin::Glass => {
+                Self { bg: [0.06, 0.06, 0.08, 0.66], muted: [0.80, 0.80, 0.84, 1.0], ..Self::DARK }
+            }
+            Skin::Light => Self {
+                bg: [0.965, 0.965, 0.975, 0.98],
+                text: [0.10, 0.10, 0.12, 1.0],
+                muted: [0.36, 0.36, 0.41, 1.0],
+                rail: [0.0, 0.0, 0.0, 0.17],
+                faint: [0.0, 0.0, 0.0, 0.07],
+                edge: [0.0, 0.0, 0.0, 0.16],
+                accent: 0.68,
+            },
+            Skin::Wallpaper => {
+                let c = paper.map(|c| 0.045 + c * 0.20);
+                Self { bg: [c[0], c[1], c[2], 0.97], muted: [0.77, 0.77, 0.81, 1.0], ..Self::DARK }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Hit {
+    /// Tıklanabilir alan.
+    pub area: Rect,
+    /// Kaydırma çubuklarında gerçek çizgi.
+    pub track: Rect,
+    pub action: Action,
+}
+
+pub struct View<'a> {
+    pub shape: Shape,
+    pub mode: Mode,
+    /// İçeriğin görünürlüğü, 0..1.
+    pub fade: f32,
+    pub track: Option<&'a Track>,
+    pub pos: f64,
+    pub volume: Level,
+    pub hover: Option<Action>,
+    pub theme: Theme,
+    /// Dalganın ilerleyişi, radyan.
+    pub phase: f32,
+    /// Dalganın gücü, 0..1. Müzik durunca 0 olur ve çizgi düzleşir.
+    pub energy: f32,
+    pub system: &'a Snapshot,
+    /// Kapatma onayı bekleyen uygulama.
+    pub confirm: Option<u64>,
+    pub rows: usize,
+    pub batteries: &'a [Battery],
+    pub tab: Tab,
+    pub skin: Skin,
+    /// Duvar kağıdının baskın rengi.
+    pub paper: [f32; 3],
+    pub players: &'a [Player],
+    pub shown: Option<&'a str>,
+    /// Oynatıcı değiştirirken şarkı bilgisinin kayması.
+    pub swipe: f32,
+    pub carry: Option<Carry<'a>>,
+    pub query: &'a str,
+    pub items: &'a [Item],
+    pub results: &'a Results,
+    pub selected: usize,
+    pub scroll: usize,
+    /// Arama kısayolu alınabildi mi.
+    pub hotkey: bool,
+    pub usage: &'a Log,
+    pub today: i64,
+    pub week: bool,
+    pub shelf: &'a [String],
+    pub moving: bool,
+    pub drop_over: bool,
+    /// Uygulamalar ve ilk dört masaüstünün kaydırması.
+    pub scrolls: [usize; 5],
+    pub blender_on: Option<bool>,
+    pub autostart: bool,
+    pub effect: Effect,
+    /// Kapağın iki rengi; şarkı değişince yavaşça geçer.
+    pub tones: [[f32; 3]; 2],
+    /// Son ses yükseklikleri, yenisi başta.
+    pub levels: &'a [f32; LEVELS],
+    pub render: Option<&'a Job>,
+    pub now: f64,
+    /// Şeritte kısa süre gösterilen haber.
+    pub notice: Option<&'a str>,
+}
+
+/// Dalga oynarken yalnızca bu alan yeniden çizilir (şarkı bölümü).
+const MUSIC: Rect = Rect::new(10.0, 6.0, 432.0, 166.0);
+
+/// Pil azalınca çizginin ve yüzdenin rengi.
+const LOW: [f32; 4] = [1.0, 0.60, 0.22, 1.0];
+const LINE: [f32; 4] = [0.075, 0.075, 0.085, 0.70];
+
+const PLAY: &str = "\u{E768}";
+const PAUSE: &str = "\u{E769}";
+const PREV: &str = "\u{E892}";
+const NEXT: &str = "\u{E893}";
+/// Buzlu zemin için küçültülmüş görüntünün boyutu.
+const FROST: (i32, i32) = (100, 65);
+
+const HOUSE: &str = "\u{E80F}";
+const LENS: &str = "\u{E721}";
+const CLOCK: &str = "\u{E916}";
+const BOX: &str = "\u{E7B8}";
+const PAINT: &str = "\u{E790}";
+const FOLDER: &str = "\u{E838}";
+const PAGE: &str = "\u{E8A5}";
+const GEAR: &str = "\u{E713}";
+/// Işık lekelerinin küçük görüntüsü.
+const GLOW: (usize, usize) = (96, 48);
+const BELL: &str = "\u{E930}";
+const NOTE: &str = "\u{E8D6}";
+const SPEAKER: &str = "\u{E767}";
+const SILENT: &str = "\u{E74F}";
+const BOLT: &str = "\u{E945}";
+const CROSS: &str = "\u{E711}";
+const DANGER: [f32; 4] = [1.0, 0.50, 0.47, 1.0];
+/// Genel ses ve beş uygulama ayırıcı çizginin üstüne sığar.
+const MIX_H: f32 = 22.0;
+
+struct Fonts {
+    small: IDWriteTextFormat,
+    small_right: IDWriteTextFormat,
+    body: IDWriteTextFormat,
+    title: IDWriteTextFormat,
+    icon: IDWriteTextFormat,
+    icon_small: IDWriteTextFormat,
+    header: IDWriteTextFormat,
+    center: IDWriteTextFormat,
+    /// Uzun adlar için gittikçe küçülen, satıra bölünen yazılar.
+    fit: Vec<IDWriteTextFormat>,
+    fit_strip: Vec<IDWriteTextFormat>,
+}
+
+pub struct Renderer {
+    pub scale: f32,
+    dc: HDC,
+    bitmap: HBITMAP,
+    #[cfg_attr(not(test), allow(dead_code))]
+    bits: *mut u8,
+    size: SIZE,
+    target: ID2D1DCRenderTarget,
+    /// Panelin değişmeyen kısmı; efekt oynarken yeniden çizilmez.
+    layer: ID2D1BitmapRenderTarget,
+    /// Şu an çizilen yer: ekran veya saklanan katman.
+    canvas: RefCell<ID2D1RenderTarget>,
+    glow: ID2D1Bitmap,
+    brush: ID2D1SolidColorBrush,
+    round: ID2D1StrokeStyle,
+    fonts: Fonts,
+    write: IDWriteFactory,
+    icons: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
+    cover: RefCell<Option<(Arc<Cover>, ID2D1Bitmap)>>,
+    look: Cell<Look>,
+    backdrop: RefCell<Option<ID2D1Bitmap>>,
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteDC(self.dc);
+            let _ = DeleteObject(self.bitmap.into());
+        }
+    }
+}
+
+fn color(c: [f32; 4], alpha: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: c[3] * alpha }
+}
+
+fn d2d(r: Rect) -> D2D_RECT_F {
+    D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
+}
+
+impl Renderer {
+    pub fn new(scale: f32) -> Result<Self> {
+        unsafe {
+            let size = SIZE { cx: (WIN_W * scale).ceil() as i32, cy: (WIN_H * scale).ceil() as i32 };
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: size.cx,
+                    biHeight: -size.cy,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let dc = CreateCompatibleDC(None);
+            SelectObject(dc, bitmap.into());
+
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0 * scale,
+                dpiY: 96.0 * scale,
+                ..Default::default()
+            })?;
+            target.BindDC(dc, &RECT { left: 0, top: 0, right: size.cx, bottom: size.cy })?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = target.CreateSolidColorBrush(&color([1.0; 4], 1.0), None)?;
+            let caps = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                miterLimit: 10.0,
+                ..Default::default()
+            };
+            let round = factory.CreateStrokeStyle(&caps, None)?;
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let layer =
+                target.CreateCompatibleRenderTarget(None, None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
+            layer.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let glow = target.CreateBitmap(
+                D2D_SIZE_U { width: GLOW.0 as u32, height: GLOW.1 as u32 },
+                None,
+                0,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                },
+            )?;
+            Ok(Self {
+                layer,
+                canvas: RefCell::new(target.cast()?),
+                glow,
+                scale,
+                dc,
+                bitmap,
+                bits: bits.cast(),
+                size,
+                target,
+                brush,
+                round,
+                fonts: fonts(&write)?,
+                write,
+                icons: RefCell::default(),
+                cover: RefCell::default(),
+                look: Cell::new(Look::DARK),
+                backdrop: RefCell::default(),
+            })
+        }
+    }
+
+    fn canvas(&self) -> ID2D1RenderTarget {
+        self.canvas.borrow().clone()
+    }
+
+    pub fn draw(&self, v: &View) -> Result<Vec<Hit>> {
+        self.look.set(Look::of(v.skin, v.paper));
+        let mut hits = Vec::new();
+        if v.mode == Mode::Panel {
+            self.draw_layer(v, &mut hits)?;
+        }
+        unsafe {
+            self.canvas().BeginDraw();
+            self.canvas().Clear(None);
+            self.body(v);
+            if v.fade > 0.0 {
+                self.canvas().PushAxisAlignedClip(&d2d(area(v)), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                match v.mode {
+                    Mode::Line => {}
+                    Mode::Strip => self.strip(v, &mut hits),
+                    Mode::Panel => {
+                        self.canvas().DrawBitmap(
+                            &self.layer.GetBitmap()?,
+                            None,
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                            None,
+                        );
+                        if v.tab == Tab::Home {
+                            self.music(v, &mut hits);
+                        }
+                        self.carry(v);
+                    }
+                }
+                self.canvas().PopAxisAlignedClip();
+            }
+            self.canvas().EndDraw(None, None)?;
+        }
+        Ok(hits)
+    }
+
+    /// Şarkı bölümü dışındaki her şeyi saydam bir katmana çizer.
+    fn draw_layer(&self, v: &View, hits: &mut Vec<Hit>) -> Result<()> {
+        *self.canvas.borrow_mut() = self.layer.cast()?;
+        unsafe {
+            self.canvas().BeginDraw();
+            self.canvas().Clear(None);
+            self.canvas().PushAxisAlignedClip(&d2d(area(v)), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        match v.tab {
+            Tab::Home => {
+                self.mixer(v, hits);
+                self.apps(v, hits);
+                self.desktops(v, hits);
+            }
+            Tab::Search => self.search(v, hits),
+            Tab::Usage => self.usage(v, hits),
+            Tab::Shelf => self.shelf(v, hits),
+            Tab::Look => self.looks(v, hits),
+        }
+        self.batteries(v);
+        self.tabs(v, hits);
+        let done = unsafe {
+            self.canvas().PopAxisAlignedClip();
+            self.canvas().EndDraw(None, None)
+        };
+        *self.canvas.borrow_mut() = self.target.cast()?;
+        done
+    }
+
+    /// Müzik çalarken bir kare: dalga ve efekt. Efektler yavaş aktığı için bütün
+    /// panel birkaç karede bir, şarkı bölümü her karede yenilenir. Bütün panelin
+    /// değişip değişmediğini söyler.
+    pub fn animate(&self, v: &View, frame: u32) -> Result<bool> {
+        self.look.set(Look::of(v.skin, v.paper));
+        let whole = match v.effect {
+            Effect::Off => false,
+            Effect::Sound => frame % 2 == 0,
+            Effect::Cover | Effect::Stars => frame % 3 == 0,
+        };
+        unsafe {
+            let c = self.canvas();
+            c.BeginDraw();
+            let clip = if whole { Rect::new(0.0, 0.0, WIN_W, WIN_H) } else { MUSIC };
+            c.PushAxisAlignedClip(&d2d(clip), D2D1_ANTIALIAS_MODE_ALIASED);
+            c.Clear(None);
+            self.body(v);
+            if whole {
+                let mode = D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+                c.DrawBitmap(&self.layer.GetBitmap()?, None, 1.0, mode, None);
+            }
+            self.music(v, &mut Vec::new());
+            c.PopAxisAlignedClip();
+            c.EndDraw(None, None)?;
+        }
+        Ok(whole)
+    }
+
+    fn effect(&self, v: &View, body: Rect, radius: f32) {
+        let k = v.fade * if v.skin == Skin::Light { 0.55 } else { 1.0 };
+        let t = v.phase / 4.5;
+        let e = v.energy;
+        match v.effect {
+            Effect::Off => {}
+            Effect::Cover => {
+                let [a, b] = v.tones;
+                let blobs = [
+                    (0.16 + 0.07 * (t * 0.5).sin(), 0.25, 0.42 + 0.22 * e, a, 0.50 + 0.35 * e),
+                    (0.82 + 0.06 * (t * 0.37).cos(), 0.80, 0.46 + 0.10 * e, b, 0.40 + 0.25 * e),
+                    (0.55 + 0.10 * (t * 0.29).sin(), 0.05, 0.30, a, 0.20 + 0.25 * e),
+                ];
+                self.glow(&blobs, body, radius, k);
+            }
+            Effect::Sound => {
+                let n = LEVELS * 2 - 1;
+                let step = (body.w - 28.0) / n as f32;
+                for i in 0..n {
+                    let level = v.levels[i.abs_diff(LEVELS - 1)];
+                    let sway = 0.72 + 0.28 * (i as f32 * 1.7 + v.phase * 0.8).sin();
+                    let h = (body.h * 0.62 * level * sway).max(2.0);
+                    let r = Rect::new(body.x + 14.0 + i as f32 * step, body.y + body.h - h - 1.0, step - 4.0, h);
+                    let mut c = self.accent(v, i as f32 / n as f32);
+                    c[3] = 0.17;
+                    self.fill(r, 2.0, c, k);
+                }
+            }
+            Effect::Stars => {
+                let c = self.accent(v, 0.3);
+                let blob = (0.78, 0.10, 0.45, calm([c[0], c[1], c[2]]), 0.22 + 0.40 * e);
+                self.glow(&[blob], body, radius, k);
+                for i in 0..70u32 {
+                    // Sabit ama dağınık yerler: her yıldız kendi hızında kayar.
+                    let h = |salt: u32| {
+                        let mut n = (i * 7 + salt + 1).wrapping_mul(2_654_435_761);
+                        n = (n ^ (n >> 15)).wrapping_mul(0x85EB_CA6B);
+                        (n ^ (n >> 13)) % 1000
+                    };
+                    let size = 0.5 + h(1) as f32 / 1000.0 * 0.9;
+                    let x = (h(2) as f32 / 1000.0 * body.w + t * size * 7.0) % body.w;
+                    let y = h(3) as f32 / 1000.0 * body.h;
+                    let p = (body.x + x, body.y + y);
+                    if !inside(p, body, radius) {
+                        continue;
+                    }
+                    let shine = 0.25 + 0.35 * (t * 1.3 + i as f32).sin().abs() + 0.30 * e;
+                    let r = Rect::new(p.0 - size, p.1 - size, size * 2.0, size * 2.0);
+                    // Bu boyda kare ile daire ayırt edilmez, kare çok daha ucuz.
+                    self.set(self.look.get().text, k * shine.min(0.9));
+                    unsafe { self.canvas().FillRectangle(&d2d(r), &self.brush) };
+                }
+            }
+        }
+    }
+
+    /// Yumuşak ışık lekeleri. Küçük çizilip büyütülür: hem ucuz hem pürüzsüz.
+    /// Her leke: yeri (0..1), yarıçapı, rengi, gücü.
+    fn glow(&self, blobs: &[(f32, f32, f32, [f32; 3], f32)], body: Rect, radius: f32, alpha: f32) {
+        let (w, h) = GLOW;
+        let shape = body.h / body.w;
+        let mut px = vec![0u8; w * h * 4];
+        for (i, p) in px.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % w) as f32 / (w - 1) as f32, (i / w) as f32 / (h - 1) as f32);
+            let mut out = [0.0f32; 4];
+            for (bx, by, r, c, power) in blobs {
+                let d2 = (x - bx).powi(2) + ((y - by) * shape).powi(2);
+                let a = (1.0 - d2 / (r * r)).max(0.0).powi(2) * power;
+                (0..3).for_each(|k| out[k] = out[k] * (1.0 - a) + c[k] * a);
+                out[3] = out[3] * (1.0 - a) + a;
+            }
+            for (to, from) in p.iter_mut().zip([out[2], out[1], out[0], out[3]]) {
+                *to = (from * 255.0 + 0.5) as u8;
+            }
+        }
+        unsafe {
+            let _ = self.glow.CopyFromMemory(None, px.as_ptr().cast(), w as u32 * 4);
+            if let Ok(brush) = self.canvas().CreateBitmapBrush(&self.glow, None, None) {
+                let (kx, ky) = (body.w / w as f32, body.h / h as f32);
+                brush.SetTransform(&Matrix3x2 { m11: kx, m12: 0.0, m21: 0.0, m22: ky, m31: body.x, m32: body.y });
+                brush.SetOpacity(alpha);
+                self.canvas().FillRoundedRectangle(&rounded(body, radius), &brush);
+            }
+        }
+    }
+
+    fn body(&self, v: &View) {
+        let s = v.shape;
+        let body = Rect::new(s.left(), s.y, s.w, s.h);
+        let color = match v.mode {
+            Mode::Line if low_battery(v.batteries).is_some() => LOW,
+            Mode::Line => LINE,
+            _ => self.look.get().bg,
+        };
+        if v.skin == Skin::Glass
+            && v.mode != Mode::Line
+            && let Some(b) = self.backdrop.borrow().as_ref()
+        {
+            let _ = self.frosted(b, body, s.r);
+        }
+        self.fill(body, s.r, color, 1.0);
+        if let (Mode::Line, Some(job)) = (v.mode, v.render) {
+            // Render ilerledikçe çizgi dolar.
+            let w = (body.w * job.done()).max(4.0);
+            self.fill(Rect { w, ..body }, s.r, self.accent(v, 0.55), 1.0);
+        }
+        if v.mode != Mode::Line {
+            self.effect(v, body, s.r);
+            // Ekranın üst kenarıyla bar arasındaki boşluk da bizim: fare en üstteyken
+            // tıklama ve bırakılan dosya alttaki pencereye gitmesin. Gözle görünmez.
+            self.fill(Rect::new(body.x, 0.0, body.w, s.y), 0.0, [0.0, 0.0, 0.0, 2.0 / 255.0], 1.0);
+        }
+        // Açık renkli pencerelerin üstünde de koyu olanların üstünde de seçilsin.
+        let edge = Rect::new(body.x + 0.5, body.y + 0.5, body.w - 1.0, body.h - 1.0);
+        self.set(self.look.get().edge, 1.0);
+        unsafe { self.canvas().DrawRoundedRectangle(&rounded(edge, s.r), &self.brush, 1.0, None) };
+    }
+
+    /// Çizilen kareyi ekrana verir. Saydam noktalar tıklamayı alttaki pencereye bırakır.
+    pub fn present(&self, hwnd: HWND, music_only: bool) -> Result<()> {
+        let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+        let k = self.scale;
+        let dirty = RECT {
+            left: (MUSIC.x * k).floor() as i32,
+            top: (MUSIC.y * k).floor() as i32,
+            right: ((MUSIC.x + MUSIC.w) * k).ceil() as i32,
+            bottom: ((MUSIC.y + MUSIC.h) * k).ceil() as i32,
+        };
+        let origin = POINT::default();
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            hdcDst: HDC::default(),
+            pptDst: std::ptr::null(),
+            psize: &self.size,
+            hdcSrc: self.dc,
+            pptSrc: &origin,
+            crKey: COLORREF(0),
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: if music_only { &dirty } else { std::ptr::null() },
+        };
+        unsafe { UpdateLayeredWindowIndirect(hwnd, &info).ok() }
+    }
+
+    fn accent(&self, v: &View, at: f32) -> [f32; 4] {
+        let (c, k) = (v.theme.color(at), self.look.get().accent);
+        [c[0] * k, c[1] * k, c[2] * k, 1.0]
+    }
+
+    fn frosted(&self, b: &ID2D1Bitmap, r: Rect, radius: f32) -> Result<()> {
+        unsafe {
+            let brush = self.canvas().CreateBitmapBrush(b, None, None)?;
+            let (kx, ky) = (WIN_W / FROST.0 as f32, WIN_H / FROST.1 as f32);
+            brush.SetTransform(&Matrix3x2 { m11: kx, m12: 0.0, m21: 0.0, m22: ky, m31: 0.0, m32: 0.0 });
+            self.canvas().FillRoundedRectangle(&rounded(r, radius), &brush);
+        }
+        Ok(())
+    }
+
+    /// Barın arkasındaki görüntüyü küçültüp bulanıklaştırır. Yalnızca açılırken
+    /// bir kez çekilir, saklanmaz.
+    pub fn capture_backdrop(&self, x: i32, y: i32) {
+        let (w, h) = FROST;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(dc, bitmap.into());
+            SetStretchBltMode(dc, HALFTONE);
+            let _ = StretchBlt(dc, 0, 0, w, h, Some(screen), x, y, self.size.cx, self.size.cy, SRCCOPY);
+            SelectObject(dc, old);
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            GetDIBits(dc, bitmap, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bitmap.into());
+            ReleaseDC(None, screen);
+        }
+        for _ in 0..3 {
+            px = blur(&px, w as usize, h as usize);
+        }
+        *self.backdrop.borrow_mut() = self.bitmap(&px, w as u32, h as u32).ok();
+    }
+
+    pub fn drop_backdrop(&self) {
+        self.backdrop.borrow_mut().take();
+    }
+
+    fn strip(&self, v: &View, hits: &mut Vec<Hit>) {
+        let x = Mode::Strip.shape(0).left();
+        let y = v.shape.y;
+        let f = v.fade;
+        if let Some(text) = v.notice {
+            self.text(BELL, &self.fonts.icon, Rect::new(x + 10.0, y, 28.0, 40.0), self.accent(v, 0.55), f);
+            self.fitted(text, &self.fonts.fit_strip, Rect::new(x + 48.0, y + 2.0, 456.0, 36.0), self.look.get().text, f);
+            return;
+        }
+        // Pil azaldıysa sürenin yerinde o görünür; çizginin neden turuncu olduğu belli olur.
+        let low = low_battery(v.batteries);
+        if let Some(b) = low {
+            let at = x + if v.track.is_some() { 364.0 } else { 452.0 };
+            self.text(device(b.kind), &self.fonts.icon_small, Rect::new(at, y, 16.0, 40.0), LOW, f);
+            self.text(&percent(b.percent as f32), &self.fonts.small_right, Rect::new(at + 12.0, y, 36.0, 40.0), LOW, f);
+        }
+        let Some(t) = v.track else {
+            self.text(NOTE, &self.fonts.icon, Rect::new(x + 10.0, y, 28.0, 40.0), self.accent(v, 0.55), f);
+            self.text(lang::t("Müzik çalmıyor"), &self.fonts.body, Rect::new(x + 42.0, y, 340.0, 40.0), self.look.get().muted, f);
+            return;
+        };
+        self.cover(v, t, Rect::new(x + 10.0, y + 6.0, 28.0, 28.0), 6.0);
+        let mut left = x + 48.0;
+        if v.energy > 0.01 {
+            self.bars(v, left, y + 20.0);
+            left += 28.0;
+        }
+        let name = Rect::new(left, y + 2.0, x + 364.0 - left, 36.0);
+        self.fitted(&heading(t), &self.fonts.fit_strip, name, self.look.get().text, f);
+        if let (None, Some(job)) = (low, v.render) {
+            self.blender_icon(v, x + 366.0, y + 12.0);
+            let done = percent((job.done() * 100.0).floor());
+            let r = Rect::new(x + 378.0, y, 34.0, 40.0);
+            self.text(&done, &self.fonts.small_right, r, self.accent(v, 0.55), f);
+        } else if low.is_none() {
+            self.text(&fmt_time(v.pos), &self.fonts.small_right, Rect::new(x + 364.0, y, 48.0, 40.0), self.look.get().muted, f);
+        }
+        self.transport(v, t, x + 416.0, y + 4.0, hits);
+    }
+
+    fn music(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y, 400.0, v.fade);
+        if let Some(t) = v.track {
+            let head = Rect::new(x, y + 10.0, w, 74.0);
+            if v.players.len() > 1 {
+                hits.push(Hit { area: head, track: head, action: Action::Swipe });
+            }
+            let f = f * (1.0 - (v.swipe.abs() / 160.0).min(0.8));
+            self.shift(v.swipe, head);
+            self.cover(v, t, Rect::new(x, y + 16.0, 64.0, 64.0), 10.0);
+            let (tx, tw) = (x + 78.0, w - 78.0);
+            let title = if t.title.is_empty() { &t.source } else { &t.title };
+            self.fitted(title, &self.fonts.fit, Rect::new(tx, y + 12.0, tw, 48.0), self.look.get().text, f);
+            let by = match t.artist.as_str() {
+                "" => t.source.clone(),
+                a => format!("{a} · {}", t.source),
+            };
+            self.text(&by, &self.fonts.body, Rect::new(tx, y + 60.0, tw, 22.0), self.look.get().muted, f);
+            self.unshift();
+            let f = v.fade;
+            let rail = Rect::new(x + 52.0, y + 98.0, w - 104.0, 4.0);
+            let done = if t.dur > 0.0 { (v.pos / t.dur) as f32 } else { 0.0 };
+            self.text(&fmt_time(v.pos), &self.fonts.small, Rect::new(x, y + 88.0, 50.0, 24.0), self.look.get().muted, f);
+            self.wave(rail, done, t.can_seek, v);
+            self.text(&fmt_time(t.dur), &self.fonts.small_right, Rect::new(x + w - 50.0, y + 88.0, 50.0, 24.0), self.look.get().muted, f);
+            if t.can_seek && t.dur > 0.0 {
+                hits.push(slider_hit(rail, Action::Seek));
+            }
+            self.transport(v, t, x - 8.0, y + 124.0, hits);
+            self.players(v, x + 94.0, y + 128.0, hits);
+        } else {
+            self.text(lang::t("Müzik çalmıyor"), &self.fonts.title, Rect::new(x, y + 14.0, w, 28.0), self.look.get().text, f);
+            let hint = lang::t("Spotify veya tarayıcıda bir şey açınca burada görünür.");
+            self.text(hint, &self.fonts.body, Rect::new(x, y + 42.0, w, 22.0), self.look.get().muted, f);
+        }
+        // Yalnızca çalan uygulamanın sesi; bilgisayarın geneli karıştırıcıda.
+        if let Some(m) = song_mix(&v.system.mixer, v.track) {
+            let speaker = if m.muted { SILENT } else { SPEAKER };
+            self.button(speaker, Action::SongMute(m.key), x + 170.0, y + 124.0, v, self.look.get().text, hits);
+            let rail = Rect::new(x + 214.0, y + 138.0, w - 254.0, 4.0);
+            let level = if m.muted { 0.0 } else { m.value };
+            let slide = Action::SongVolume(m.key);
+            self.slider(rail, level, v.hover == Some(slide), v);
+            hits.push(slider_hit(rail, slide));
+            let percent = format!("{}", (level * 100.0).round());
+            self.text(&percent, &self.fonts.small_right, Rect::new(x + w - 34.0, y + 128.0, 34.0, 24.0), self.look.get().muted, f);
+        }
+    }
+
+    fn shift(&self, dx: f32, clip: Rect) {
+        unsafe {
+            self.canvas().PushAxisAlignedClip(&d2d(clip), D2D1_ANTIALIAS_MODE_ALIASED);
+            self.canvas().SetTransform(&Matrix3x2 { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, m31: dx, m32: 0.0 });
+        }
+    }
+
+    fn unshift(&self) {
+        unsafe {
+            self.canvas().SetTransform(&Matrix3x2 { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, m31: 0.0, m32: 0.0 });
+            self.canvas().PopAxisAlignedClip();
+        }
+    }
+
+    /// Açık oynatıcıların simgeleri; gösterilenin altı çizili.
+    fn players(&self, v: &View, x: f32, y: f32, hits: &mut Vec<Hit>) {
+        const SHOWN: usize = 3;
+        if v.players.len() < 2 {
+            return;
+        }
+        let at = v.players.iter().position(|p| Some(p.id.as_str()) == v.shown).unwrap_or(0);
+        let first = at.saturating_sub(SHOWN - 1);
+        for (i, p) in v.players.iter().enumerate().skip(first).take(SHOWN) {
+            let area = Rect::new(x + (i - first) as f32 * 24.0, y, 24.0, 24.0);
+            let action = Action::Player(i);
+            if v.hover == Some(action) {
+                self.fill(area, 7.0, self.look.get().rail, v.fade);
+            }
+            let alpha = if i == at { v.fade } else { v.fade * 0.55 };
+            let r = Rect::new(area.x + 4.0, y + 3.0, 16.0, 16.0);
+            match v.system.apps.iter().find(|a| a.name.eq_ignore_ascii_case(&p.name)) {
+                Some(a) => self.icon(&a.path, r.x, r.y, alpha),
+                None => {
+                    self.fill(r, 8.0, self.look.get().rail, alpha);
+                    let letter: String = p.name.chars().take(1).collect();
+                    self.text(&letter, &self.fonts.fit_strip[2], r, self.look.get().text, alpha);
+                }
+            }
+            if i == at {
+                self.fill(Rect::new(area.x + 7.0, y + 21.0, 10.0, 2.0), 1.0, self.accent(v, 0.55), v.fade);
+            }
+            hits.push(Hit { area, track: area, action });
+        }
+    }
+
+    fn mixer(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (458.0, v.shape.y, 312.0, v.fade);
+        self.text(t("Ses karıştırıcı"), &self.fonts.header, Rect::new(x, y + 12.0, 150.0, 24.0), self.look.get().muted, f);
+        self.palette(v, x + w, y + 24.0, hits);
+        let top = y + 38.0;
+        self.text(SPEAKER, &self.fonts.icon_small, Rect::new(x, top + 3.0, 16.0, 16.0), self.look.get().text, f);
+        self.channel(t("Tüm bilgisayar"), v.volume, [Action::Mute, Action::Volume], top, v, hits);
+        for (i, m) in v.system.mixer.iter().filter(|m| m.shown).enumerate() {
+            let top = top + (i + 1) as f32 * MIX_H;
+            self.icon(&m.path, x, top + 3.0, f);
+            let level = Level { value: m.value, muted: m.muted };
+            self.channel(&m.name, level, [Action::MixMute(m.key), Action::MixVolume(m.key)], top, v, hits);
+        }
+    }
+
+    fn channel(&self, name: &str, l: Level, [mute, slide]: [Action; 2], top: f32, v: &View, hits: &mut Vec<Hit>) {
+        let (x, w, f) = (458.0, 312.0, v.fade);
+        self.text(name, &self.fonts.body, Rect::new(x + 24.0, top, 98.0, MIX_H), self.look.get().text, f);
+        let area = Rect::new(x + 124.0, top, 22.0, MIX_H);
+        if v.hover == Some(mute) {
+            self.fill(area, 11.0, self.look.get().rail, f);
+        }
+        let glyph = if l.muted { SILENT } else { SPEAKER };
+        self.text(glyph, &self.fonts.icon_small, area, if l.muted { self.look.get().muted } else { self.look.get().text }, f);
+        hits.push(Hit { area, track: area, action: mute });
+        let rail = Rect::new(x + 158.0, top + 9.0, 110.0, 4.0);
+        let level = if l.muted { 0.0 } else { l.value };
+        self.slider(rail, level, v.hover == Some(slide), v);
+        let area = Rect::new(rail.x - 8.0, top, rail.w + 16.0, MIX_H);
+        hits.push(Hit { area, track: rail, action: slide });
+        let percent = format!("{}", (level * 100.0).round());
+        self.text(&percent, &self.fonts.small_right, Rect::new(x + w - 34.0, top, 34.0, MIX_H), self.look.get().muted, f);
+    }
+
+    fn apps(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 180.0, 264.0, v.fade);
+        self.fill(Rect::new(30.0, y - 5.0, 740.0, 1.0), 0.0, self.look.get().faint, f);
+        self.text(t("Uygulamalar"), &self.fonts.header, Rect::new(x, y, w, 24.0), self.look.get().muted, f);
+        for (i, a) in visible_apps(&v.system.apps, v.rows, v.scrolls[0]).into_iter().enumerate() {
+            self.app(a, Rect::new(x, y + 26.0 + i as f32 * ROW_H, w, ROW_H), v, hits);
+        }
+        let closed = v.system.apps.iter().filter(|a| a.closed).count();
+        let room = v.rows.saturating_sub(closed);
+        self.scrollbar(v.system.apps.len() - closed, room, v.scrolls[0], x + w + 5.0, y + 26.0, v);
+    }
+
+    /// Liste sığmıyorsa sağında ince bir çubuk nerede olunduğunu gösterir.
+    fn scrollbar(&self, len: usize, rows: usize, at: usize, x: f32, y: f32, v: &View) {
+        let Some((top, size)) = scroll_thumb(len, rows, at) else { return };
+        let track = Rect::new(x, y + 2.0, 3.0, rows as f32 * ROW_H - 4.0);
+        self.fill(track, 1.5, self.look.get().faint, v.fade);
+        let thumb = Rect { y: track.y + track.h * top, h: track.h * size, ..track };
+        self.fill(thumb, 1.5, self.look.get().muted, v.fade * 0.6);
+    }
+
+    fn app(&self, a: &AppRow, r: Rect, v: &View, hits: &mut Vec<Hit>) {
+        let f = v.fade;
+        self.icon(&a.path, r.x, r.y + 5.0, if a.closed { f * 0.45 } else { f });
+        let asking = v.confirm == Some(a.key);
+        let (label, action) = match (a.closed, asking, a.windowed) {
+            (true, ..) => (t("Aç"), Action::OpenApp(a.key)),
+            (_, true, true) => (t("Kapat?"), Action::CloseApp(a.key)),
+            (_, true, false) => (t("Zorla kapat?"), Action::CloseApp(a.key)),
+            _ => ("", Action::CloseApp(a.key)),
+        };
+        let bw = match (label, asking && !a.windowed) {
+            ("", _) => 24.0,
+            (_, true) => 86.0,
+            _ => 52.0,
+        };
+        let area = Rect::new(r.x + r.w - bw, r.y + 2.0, bw, 22.0);
+        let end = if asking { r.w - bw - 30.0 } else { 96.0 };
+        self.text(&a.name, &self.fonts.body, Rect::new(r.x + 24.0, r.y, end, r.h), if a.closed { self.look.get().muted } else { self.look.get().text }, f);
+        if !asking && !a.closed {
+            let usage = match a.cpu {
+                Some(c) => format!("{}   {}", percent(c), fmt_mem(a.mem)),
+                None => fmt_mem(a.mem),
+            };
+            self.text(&usage, &self.fonts.small_right, Rect::new(r.x + 120.0, r.y, r.w - 150.0, r.h), self.look.get().muted, f);
+        }
+        let hover = v.hover == Some(action);
+        if hover || !label.is_empty() {
+            self.fill(area, 11.0, if hover { self.look.get().rail } else { self.look.get().faint }, f);
+        }
+        if label.is_empty() {
+            self.text(CROSS, &self.fonts.icon_small, area, if hover { self.look.get().text } else { self.look.get().muted }, f);
+        } else {
+            let c = if asking { DANGER } else { self.accent(v, 0.55) };
+            self.text(label, &self.fonts.fit_strip[2], area, c, f);
+        }
+        hits.push(Hit { area, track: area, action });
+    }
+
+    fn desktops(&self, v: &View, hits: &mut Vec<Hit>) {
+        const SHOWN: usize = 4;
+        const GAP: f32 = 10.0;
+        let (x, y, f) = (314.0, v.shape.y + 180.0, v.fade);
+        let list = &v.system.desktops;
+        let n = list.len().clamp(1, SHOWN) as f32;
+        let w = (456.0 - GAP * (n - 1.0)) / n;
+        for (i, d) in list.iter().take(SHOWN).enumerate() {
+            let left = x + i as f32 * (w + GAP);
+            let head = Rect::new(left, y, w, 24.0);
+            let action = Action::Desktop(i);
+            if v.carry.is_some_and(|c| c.over == Some(i)) {
+                let column = Rect::new(left, y, w, 26.0 + v.rows as f32 * ROW_H);
+                self.fill(column, 10.0, self.look.get().rail, f);
+            }
+            if v.hover == Some(action) {
+                self.fill(head, 8.0, self.look.get().rail, f);
+            }
+            let c = if d.current { self.accent(v, 0.55) } else { self.look.get().muted };
+            self.text(&d.name, &self.fonts.header, Rect::new(left + 6.0, y, w - 12.0, 24.0), c, f);
+            hits.push(Hit { area: head, track: head, action });
+            if d.windows.is_empty() {
+                self.text(t("Boş"), &self.fonts.small, Rect::new(left + 6.0, y + 26.0, w - 12.0, ROW_H), self.look.get().muted, f);
+            }
+            let from = v.scrolls[i + 1].min(last_scroll(d.windows.len(), v.rows));
+            self.scrollbar(d.windows.len(), v.rows, from, left + w + 2.0, y + 26.0, v);
+            for (j, win) in d.windows.iter().skip(from).take(v.rows).enumerate() {
+                let row = Rect::new(left, y + 26.0 + j as f32 * ROW_H, w, ROW_H);
+                let (go, close) = (Action::Go(win.hwnd), Action::CloseWindow(win.hwnd));
+                let hover = v.hover == Some(go) || v.hover == Some(close);
+                if hover {
+                    self.fill(row, 8.0, self.look.get().faint, f);
+                }
+                self.icon(&win.path, left + 6.0, row.y + 5.0, f);
+                let tail = if hover { 54.0 } else { 34.0 };
+                self.text(&win.title, &self.fonts.small, Rect::new(left + 28.0, row.y, w - tail, ROW_H), self.look.get().text, f);
+                hits.push(Hit { area: row, track: row, action: go });
+                let x_area = Rect::new(left + w - 24.0, row.y + 2.0, 22.0, 22.0);
+                if hover {
+                    let on = v.hover == Some(close);
+                    self.text(CROSS, &self.fonts.icon_small, x_area, if on { DANGER } else { self.look.get().muted }, f);
+                }
+                hits.push(Hit { area: x_area, track: x_area, action: close });
+            }
+        }
+    }
+
+    fn batteries(&self, v: &View) {
+        let (x, f) = (30.0, v.fade);
+        let y = v.shape.y + 212.0 + v.rows as f32 * ROW_H;
+        self.fill(Rect::new(x, y - 1.0, 740.0, 1.0), 0.0, self.look.get().faint, f);
+        if v.batteries.is_empty() {
+            self.text(t("Pil bildiren cihaz yok"), &self.fonts.small, Rect::new(x, y + 3.0, 300.0, 24.0), self.look.get().muted, f);
+        }
+        // Yer daralınca adlar gizlenir, simge ve yüzde kalır.
+        let tight = v.batteries.len() > 2 || (v.render.is_some() && v.batteries.len() > 1);
+        let step = if tight { 112.0 } else { 250.0 };
+        let shown = v.batteries.len().min(if v.render.is_some() { 2 } else { 4 });
+        for (i, b) in v.batteries.iter().take(shown).enumerate() {
+            let left = x + i as f32 * step;
+            let low = low_battery(std::slice::from_ref(b)).is_some();
+            let c = if low { LOW } else { self.accent(v, 0.55) };
+            let look = self.look.get();
+            self.text(device(b.kind), &self.fonts.icon_small, Rect::new(left, y + 3.0, 16.0, 24.0), look.text, f);
+            if !tight {
+                self.text(&b.name, &self.fonts.small, Rect::new(left + 24.0, y + 3.0, 116.0, 24.0), look.text, f);
+            }
+            let rail = Rect::new(left + if tight { 22.0 } else { 146.0 }, y + 12.0, 34.0, 6.0);
+            self.fill(rail, 3.0, look.rail, f);
+            self.fill(Rect { w: (rail.w * b.percent as f32 / 100.0).max(6.0), ..rail }, 3.0, c, f);
+            let place = Rect::new(rail.x + 36.0, y + 3.0, 38.0, 24.0);
+            self.text(&percent(b.percent as f32), &self.fonts.small_right, place, if low { LOW } else { look.muted }, f);
+            if b.charging && !tight {
+                self.text(BOLT, &self.fonts.icon_small, Rect::new(left + 222.0, y + 3.0, 16.0, 24.0), c, f);
+            }
+        }
+        if let Some(job) = v.render {
+            let left = x + if shown == 0 { 170.0 } else { shown as f32 * step };
+            self.blender_icon(v, left, y + 7.0);
+            let rail = Rect::new(left + 24.0, y + 12.0, 60.0, 6.0);
+            self.fill(rail, 3.0, self.look.get().rail, f);
+            self.fill(Rect { w: (rail.w * job.done()).max(6.0), ..rail }, 3.0, self.accent(v, 0.55), f);
+            let text = Rect::new(left + 94.0, y + 3.0, 580.0 - left - 94.0, 24.0);
+            self.text(&job.text(v.now), &self.fonts.small, text, self.look.get().muted, f);
+        }
+    }
+
+    fn blender_icon(&self, v: &View, x: f32, y: f32) {
+        let path = v.system.apps.iter().find(|a| a.name.eq_ignore_ascii_case("blender")).map_or("\\", |a| &a.path);
+        self.icon(path, x, y, v.fade);
+    }
+
+    /// Sayfa simgeleri, pillerin sağındaki boşlukta.
+    fn tabs(&self, v: &View, hits: &mut Vec<Hit>) {
+        const CELL: f32 = 36.0;
+        let y = v.shape.y + 212.0 + v.rows as f32 * ROW_H;
+        let left = 770.0 - CELL * Tab::ALL.len() as f32;
+        for (i, tab) in Tab::ALL.into_iter().enumerate() {
+            let area = Rect::new(left + i as f32 * CELL, y + 2.0, CELL, 26.0);
+            let action = Action::Tab(tab);
+            let on = tab == v.tab;
+            if on || v.hover == Some(action) {
+                self.fill(area, 8.0, if on { self.look.get().rail } else { self.look.get().faint }, v.fade);
+            }
+            let glyph = match tab {
+                Tab::Home => HOUSE,
+                Tab::Search => LENS,
+                Tab::Usage => CLOCK,
+                Tab::Shelf => BOX,
+                Tab::Look => PAINT,
+            };
+            let c = if on { self.accent(v, 0.55) } else { self.look.get().muted };
+            self.text(glyph, &self.fonts.icon, area, c, v.fade);
+            hits.push(Hit { area, track: area, action });
+        }
+    }
+
+    /// Tutulan pencere farenin ucunda taşınır.
+    fn carry(&self, v: &View) {
+        let Some(c) = v.carry else { return };
+        let r = Rect::new((c.at.0 + 10.0).min(612.0), c.at.1 + 6.0, 170.0, 28.0);
+        let mut bg = self.look.get().bg;
+        bg[3] = 1.0;
+        self.fill(r, 8.0, bg, 1.0);
+        self.fill(r, 8.0, self.look.get().rail, 1.0);
+        self.icon(&c.win.path, r.x + 8.0, r.y + 6.0, 1.0);
+        let name = Rect::new(r.x + 30.0, r.y, r.w - 38.0, r.h);
+        self.text(&c.win.title, &self.fonts.small, name, self.look.get().text, 1.0);
+    }
+
+    fn search(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.fill(Rect::new(x, y, w, 34.0), 10.0, look.faint, f);
+        self.text(LENS, &self.fonts.icon, Rect::new(x + 8.0, y, 24.0, 34.0), look.muted, f);
+        let field = Rect::new(x + 40.0, y, w - 260.0, 34.0);
+        if v.query.is_empty() {
+            let key = if v.hotkey {
+                t("Uygulama, dosya veya ayar ara  (Alt+Boşluk)")
+            } else {
+                t("Uygulama, dosya veya ayar ara")
+            };
+            self.text(key, &self.fonts.body, field, look.muted, f);
+        } else {
+            self.text(v.query, &self.fonts.body, field, look.text, f);
+        }
+        let end = field.x + self.width(v.query, &self.fonts.body).min(field.w) + 1.0;
+        self.fill(Rect::new(end, y + 9.0, 1.5, 16.0), 0.5, self.accent(v, 0.55), f);
+        let status = match (v.results.files, v.query.trim().is_empty()) {
+            _ if !v.results.ready => t("Hazırlanıyor…").to_string(),
+            (None, _) => t("Diskler ilk kez taranıyor…").to_string(),
+            (Some(n), true) => format!("{} {}", thousands(n), t("dosya hazır")),
+            (_, false) => {
+                format!("{} {} · {:.0} ms", thousands(v.results.total), t("sonuç"), v.results.millis)
+            },
+        };
+        self.text(&status, &self.fonts.small_right, Rect::new(x + w - 210.0, y, 200.0, 34.0), look.muted, f);
+
+        let top = y + 42.0;
+        if v.items.is_empty() {
+            let hint = if v.query.trim().is_empty() {
+                t("Son açtıkların burada görünecek.")
+            } else {
+                t("Bir şey bulunamadı.")
+            };
+            self.text(hint, &self.fonts.body, Rect::new(x + 8.0, top, w, RESULT_H), look.muted, f);
+        }
+        for (i, item) in v.items.iter().enumerate().skip(v.scroll).take(result_rows(v.rows)) {
+            let row = Rect::new(x, top + (i - v.scroll) as f32 * RESULT_H, w, RESULT_H);
+            let (open, folder) = (Action::Result(i), Action::ResultFolder(i));
+            let hover = v.hover == Some(open) || v.hover == Some(folder);
+            if i == v.selected {
+                self.fill(row, 8.0, look.rail, f);
+            } else if hover {
+                self.fill(row, 8.0, look.faint, f);
+            }
+            match item.kind {
+                Kind::Setting => {
+                    let r = Rect::new(row.x + 10.0, row.y + 6.0, 16.0, 16.0);
+                    self.text(GEAR, &self.fonts.icon_small, r, look.muted, f);
+                }
+                _ => self.icon(&item.target, row.x + 10.0, row.y + 6.0, f),
+            }
+            self.text(&item.name, &self.fonts.body, Rect::new(x + 36.0, row.y, 310.0, RESULT_H), look.text, f);
+            let place = match item.kind {
+                Kind::File | Kind::Folder => item.target.rsplit_once('\\').map_or("", |p| p.0),
+                Kind::App => t("Uygulama"),
+                Kind::Setting => t("Windows ayarı"),
+                Kind::Window(_) => t("Açık pencere"),
+            };
+            self.text(place, &self.fonts.small, Rect::new(x + 358.0, row.y, 340.0, RESULT_H), look.muted, f);
+            hits.push(Hit { area: row, track: row, action: open });
+            if matches!(item.kind, Kind::File | Kind::Folder) && (hover || i == v.selected) {
+                let area = Rect::new(x + w - 34.0, row.y + 2.0, 26.0, 24.0);
+                let c = if v.hover == Some(folder) { look.text } else { look.muted };
+                self.text(FOLDER, &self.fonts.icon_small, area, c, f);
+                hits.push(Hit { area, track: area, action: folder });
+            }
+        }
+    }
+
+    fn pill(&self, label: &str, action: Action, on: bool, r: Rect, v: &View, hits: &mut Vec<Hit>) {
+        let look = self.look.get();
+        let bg = if on || v.hover == Some(action) { look.rail } else { look.faint };
+        self.fill(r, r.h / 2.0, bg, v.fade);
+        let c = if on { self.accent(v, 0.55) } else { look.text };
+        self.text(label, &self.fonts.fit_strip[2], r, c, v.fade);
+        hits.push(Hit { area: r, track: r, action });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn switch(&self, name: &str, action: Action, on: bool, x: f32, y: f32, w: f32, v: &View, hits: &mut Vec<Hit>) {
+        self.text(name, &self.fonts.header, Rect::new(x, y, w, 26.0), self.look.get().muted, v.fade);
+        let label = if on { t("açık") } else { t("kapalı") };
+        self.pill(label, action, on, Rect::new(x + w, y, 58.0, 26.0), v, hits);
+    }
+
+    fn usage(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, f) = (30.0, v.shape.y + 14.0, v.fade);
+        let look = self.look.get();
+        let height = page_height(v.rows);
+        self.pill(t("Bugün"), Action::Week(false), !v.week, Rect::new(x, y, 70.0, 26.0), v, hits);
+        self.pill(t("7 gün"), Action::Week(true), v.week, Rect::new(x + 76.0, y, 70.0, 26.0), v, hits);
+        let days = if v.week { v.today - 6..=v.today } else { v.today..=v.today };
+        let total: u32 = days.clone().map(|d| v.usage.total(d)).sum();
+        self.text(&usage::fmt_secs(total), &self.fonts.title, Rect::new(x, y + 34.0, 250.0, 30.0), look.text, f);
+        let render = v.usage.render(days.clone());
+        let line = if render > 0 { format!("Blender render: {}", usage::fmt_secs(render)) } else { String::new() };
+        self.text(&line, &self.fonts.small, Rect::new(x, y + 62.0, 250.0, 20.0), look.muted, f);
+
+        // Son yedi gün.
+        let (top, bottom) = (y + 92.0, y + height - 46.0);
+        let most = (v.today - 6..=v.today).map(|d| v.usage.total(d)).max().unwrap_or(0).max(1) as f32;
+        for (i, day) in (v.today - 6..=v.today).enumerate() {
+            let left = x + i as f32 * 36.0;
+            let h = ((bottom - top) * v.usage.total(day) as f32 / most).max(3.0);
+            let c = if v.week || day == v.today { self.accent(v, i as f32 / 7.0) } else { look.rail };
+            self.fill(Rect::new(left + 5.0, bottom - h, 20.0, h), 5.0, c, f);
+            let r = Rect::new(left, bottom + 4.0, 30.0, 18.0);
+            self.text(usage::day_name(day), &self.fonts.fit_strip[2], r, look.muted, f);
+        }
+
+        let (lx, lw) = (x + 290.0, 450.0);
+        let apps = v.usage.apps(days);
+        if apps.is_empty() {
+            let hint = t("Saymaya yeni başladı. Birkaç dakika sonra burada görünür.");
+            self.text(hint, &self.fonts.body, Rect::new(lx, y, lw, 26.0), look.muted, f);
+        }
+        // Uzunluklar tek ölçekte: koyu renk önde, soluk renk arkada.
+        let most = apps.iter().map(|a| a.front.max(a.back)).max().unwrap_or(1).max(1) as f32;
+        const ROW: f32 = 36.0;
+        for (i, a) in apps.iter().take(((height - 14.0) / ROW) as usize).enumerate() {
+            let top = y + i as f32 * ROW;
+            self.icon(&a.path, lx, top + 8.0, f);
+            self.text(&app_name(&a.path), &self.fonts.body, Rect::new(lx + 26.0, top, 130.0, 32.0), look.text, f);
+            let rail = Rect::new(lx + 164.0, top + 8.0, 150.0, 6.0);
+            self.fill(rail, 3.0, look.faint, f);
+            if a.front > 0 {
+                let w = (rail.w * a.front as f32 / most).max(6.0);
+                self.fill(Rect { w, ..rail }, 3.0, self.accent(v, 0.55), f);
+            }
+            if a.back > 0 {
+                let w = (rail.w * a.back as f32 / most).max(4.0);
+                self.fill(Rect { y: top + 19.0, w, h: 4.0, ..rail }, 2.0, look.rail, f);
+                let r = Rect::new(lx + lw - 130.0, top + 14.0, 130.0, 16.0);
+                self.text(&format!("{} {}", t("arkada"), usage::fmt_secs(a.back)), &self.fonts.small_right, r, look.muted, f);
+            }
+            let r = Rect::new(lx + lw - 90.0, top + if a.back > 0 { 0.0 } else { 3.0 }, 90.0, 16.0);
+            let front = if a.front > 0 { usage::fmt_secs(a.front) } else { "—".into() };
+            self.text(&front, &self.fonts.small_right, r, look.text, f);
+        }
+    }
+
+    fn shelf(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        let page = Rect::new(x, y + 36.0, w, page_height(v.rows) - 56.0);
+        if v.drop_over {
+            self.fill(page, 12.0, look.rail, f);
+        }
+        if v.shelf.is_empty() {
+            self.set(look.rail, f);
+            unsafe { self.canvas().DrawRoundedRectangle(&rounded(page, 12.0), &self.brush, 1.5, None) };
+            let mid = page.y + page.h / 2.0;
+            self.text(BOX, &self.fonts.icon, Rect::new(x, mid - 34.0, w, 30.0), self.accent(v, 0.55), f);
+            let hint = t("Dosyaları ekranın üstündeki çizgiye sürükle, burada bekler.");
+            self.text(hint, &self.fonts.center, Rect::new(x, mid, w, 24.0), look.muted, f);
+            return;
+        }
+        let title = format!("{} {}", v.shelf.len(), t("dosya rafta"));
+        self.text(&title, &self.fonts.header, Rect::new(x, y, 160.0, 26.0), look.muted, f);
+        let mut at = x + w;
+        for (label, action, on, pw) in [
+            (t("Temizle"), Action::ShelfClear, false, 74.0),
+            (t("Hepsini sürükle"), Action::ShelfAll, false, 118.0),
+            (t("Taşı"), Action::ShelfMove(true), v.moving, 58.0),
+            (t("Kopyala"), Action::ShelfMove(false), !v.moving, 74.0),
+        ] {
+            at -= pw;
+            self.pill(label, action, on, Rect::new(at, y, pw, 26.0), v, hits);
+            at -= 8.0;
+        }
+        const COLS: usize = 5;
+        let (tw, th) = ((w - 8.0 * (COLS - 1) as f32) / COLS as f32, 88.0);
+        for (i, path) in v.shelf.iter().enumerate() {
+            let (col, row) = ((i % COLS) as f32, (i / COLS) as f32);
+            let r = Rect::new(x + col * (tw + 8.0), y + 38.0 + row * (th + 8.0), tw, th);
+            let (item, remove) = (Action::ShelfItem(i), Action::ShelfRemove(i));
+            let hover = v.hover == Some(item) || v.hover == Some(remove);
+            self.fill(r, 10.0, if hover { look.rail } else { look.faint }, f);
+            self.thumb(path, Rect::new(r.x + tw / 2.0 - 24.0, r.y + 8.0, 48.0, 48.0), f);
+            let name = path.rsplit('\\').next().unwrap_or(path);
+            self.text(name, &self.fonts.center, Rect::new(r.x + 8.0, r.y + 60.0, tw - 16.0, 22.0), look.text, f);
+            hits.push(Hit { area: r, track: r, action: item });
+            if hover {
+                let area = Rect::new(r.x + tw - 26.0, r.y + 4.0, 22.0, 22.0);
+                let c = if v.hover == Some(remove) { DANGER } else { look.muted };
+                self.text(CROSS, &self.fonts.icon_small, area, c, f);
+                hits.push(Hit { area, track: area, action: remove });
+            }
+        }
+    }
+
+    fn looks(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, f) = (30.0, v.shape.y + 14.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Tema"), &self.fonts.header, Rect::new(x, y, 200.0, 24.0), look.muted, f);
+        for (i, skin) in Skin::ALL.into_iter().enumerate() {
+            let r = Rect::new(x + i as f32 * 187.0, y + 30.0, 179.0, 130.0);
+            let action = Action::Skin(skin);
+            self.fill(r, 12.0, if v.hover == Some(action) { look.rail } else { look.faint }, f);
+            // Küçük önizleme temanın kendi renkleriyle çizilir.
+            let p = Look::of(skin, v.paper);
+            let mini = Rect::new(r.x + 12.0, r.y + 12.0, r.w - 24.0, 76.0);
+            let mut bg = p.bg;
+            bg[3] = if skin == Skin::Glass { 0.45 } else { 1.0 };
+            self.fill(mini, 10.0, bg, f);
+            self.set(look.rail, f);
+            unsafe { self.canvas().DrawRoundedRectangle(&rounded(mini, 10.0), &self.brush, 1.0, None) };
+            self.fill(Rect::new(mini.x + 10.0, mini.y + 12.0, 26.0, 26.0), 6.0, p.rail, f);
+            self.fill(Rect::new(mini.x + 44.0, mini.y + 16.0, 70.0, 6.0), 3.0, p.text, f);
+            self.fill(Rect::new(mini.x + 44.0, mini.y + 28.0, 44.0, 5.0), 2.5, p.muted, f);
+            let c = v.theme.color(0.55).map(|c| c * p.accent);
+            self.fill(Rect::new(mini.x + 10.0, mini.y + 54.0, 90.0, 5.0), 2.5, [c[0], c[1], c[2], 1.0], f);
+            let name = Rect::new(r.x, r.y + 96.0, r.w, 24.0);
+            let on = skin == v.skin;
+            self.text(skin.title(), &self.fonts.center, name, if on { self.accent(v, 0.55) } else { look.text }, f);
+            if on {
+                self.set(self.accent(v, 0.55), f);
+                unsafe { self.canvas().DrawRoundedRectangle(&rounded(r, 12.0), &self.brush, 2.0, None) };
+            }
+            hits.push(Hit { area: r, track: r, action });
+        }
+        self.text(t("Vurgu rengi"), &self.fonts.header, Rect::new(x, y + 184.0, 200.0, 24.0), look.muted, f);
+        self.palette(v, x + 120.0, y + 224.0, hits);
+        self.text(t("Arka plan"), &self.fonts.header, Rect::new(x + 290.0, y + 184.0, 200.0, 24.0), look.muted, f);
+        let mut at = x + 290.0;
+        for e in Effect::ALL {
+            let w = if e == Effect::Off { 56.0 } else { 100.0 };
+            self.pill(e.title(), Action::Effect(e), e == v.effect, Rect::new(at, y + 211.0, w, 26.0), v, hits);
+            at += w + 8.0;
+        }
+        let row = y + 262.0;
+        self.text(t("Dil"), &self.fonts.header, Rect::new(x, row, 60.0, 26.0), look.muted, f);
+        self.pill("Türkçe", Action::English(false), !english(), Rect::new(x + 84.0, row, 70.0, 26.0), v, hits);
+        self.pill("English", Action::English(true), english(), Rect::new(x + 162.0, row, 70.0, 26.0), v, hits);
+        self.switch(t("Windows açılınca başlat"), Action::Autostart, v.autostart, x + 290.0, row, 176.0, v, hits);
+        if let Some(on) = v.blender_on {
+            self.switch(t("Blender takibi"), Action::BlenderTrack, on, x + 540.0, row, 120.0, v, hits);
+        }
+    }
+
+    fn transport(&self, v: &View, t: &Track, x: f32, y: f32, hits: &mut Vec<Hit>) {
+        self.button(PREV, Action::Prev, x, y, v, self.look.get().text, hits);
+        self.button(if t.playing { PAUSE } else { PLAY }, Action::Toggle, x + 32.0, y, v, self.look.get().text, hits);
+        self.button(NEXT, Action::Next, x + 64.0, y, v, self.look.get().text, hits);
+    }
+
+    /// Şarkının kapağı; yoksa nota simgesi.
+    fn cover(&self, v: &View, t: &Track, r: Rect, radius: f32) {
+        if let Some(c) = &t.cover {
+            let mut cache = self.cover.borrow_mut();
+            if cache.as_ref().is_none_or(|(old, _)| !Arc::ptr_eq(old, c)) {
+                *cache = self.bitmap(&c.pixels, cover::SIDE, cover::SIDE).ok().map(|b| (c.clone(), b));
+            }
+            if let Some((_, b)) = cache.as_ref()
+                && self.picture(b, cover::SIDE as f32, r, radius, v.fade).is_ok()
+            {
+                return;
+            }
+        }
+        self.fill(r, radius, self.look.get().faint, v.fade);
+        self.text(NOTE, &self.fonts.icon, r, self.accent(v, 0.55), v.fade);
+    }
+
+    /// 16 piksellik uygulama simgesi. Dosyadan bir kez okunur.
+    fn icon(&self, path: &str, x: f32, y: f32, alpha: f32) {
+        const SIDE: i32 = 32;
+        let mut cache = self.icons.borrow_mut();
+        // Uzun aramalardan sonra bellekte yüzlerce simge kalmasın.
+        if cache.len() > 300 {
+            cache.clear();
+        }
+        let icon = cache
+            .entry(path.to_string())
+            .or_insert_with(|| {
+                // Mağaza uygulamalarının dosya simgesi yoktur, simgeyi Başlat menüsü verir.
+                let store = path.starts_with("shell:");
+                let px = if store { shelf::picture(path, SIDE) } else { file_icon(path, SIDE) };
+                px.and_then(|px| self.bitmap(&px, SIDE as u32, SIDE as u32).ok())
+            });
+        let r = Rect::new(x, y, 16.0, 16.0);
+        match icon {
+            Some(b) => drop(self.picture(b, SIDE as f32, r, 0.0, alpha)),
+            None => {
+                let glyph = if path.contains('\\') { PAGE } else { SPEAKER };
+                self.text(glyph, &self.fonts.icon_small, r, self.look.get().muted, alpha);
+            }
+        }
+    }
+
+    /// Raftaki dosyanın küçük resmi.
+    fn thumb(&self, path: &str, r: Rect, alpha: f32) {
+        const SIDE: i32 = 96;
+        let mut cache = self.icons.borrow_mut();
+        let b = cache.entry(format!("raf:{path}")).or_insert_with(|| {
+            shelf::picture(path, SIDE).and_then(|px| self.bitmap(&px, SIDE as u32, SIDE as u32).ok())
+        });
+        if let Some(b) = b {
+            let _ = self.picture(b, SIDE as f32, r, 4.0, alpha);
+        }
+    }
+
+    fn bitmap(&self, pixels: &[u8], w: u32, h: u32) -> Result<ID2D1Bitmap> {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width: w, height: h };
+        unsafe { self.canvas().CreateBitmap(size, Some(pixels.as_ptr().cast()), w * 4, &props) }
+    }
+
+    fn picture(&self, b: &ID2D1Bitmap, side: f32, r: Rect, radius: f32, alpha: f32) -> Result<()> {
+        unsafe {
+            let brush = self.canvas().CreateBitmapBrush(b, None, None)?;
+            let k = r.w / side;
+            brush.SetTransform(&Matrix3x2 { m11: k, m12: 0.0, m21: 0.0, m22: k, m31: r.x, m32: r.y });
+            brush.SetOpacity(alpha);
+            self.canvas().FillRoundedRectangle(&rounded(r, radius), &brush);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn button(&self, icon: &str, action: Action, x: f32, y: f32, v: &View, c: [f32; 4], hits: &mut Vec<Hit>) {
+        let area = Rect::new(x, y, 32.0, 32.0);
+        if v.hover == Some(action) {
+            self.fill(area, 16.0, self.look.get().rail, v.fade);
+        }
+        self.text(icon, &self.fonts.icon, area, c, v.fade);
+        hits.push(Hit { area, track: area, action });
+    }
+
+    fn slider(&self, r: Rect, value: f32, hover: bool, v: &View) {
+        let value = value.clamp(0.0, 1.0);
+        self.fill(r, 2.0, self.look.get().rail, v.fade);
+        self.fill(Rect::new(r.x, r.y, r.w * value, r.h), 2.0, self.accent(v, 0.55), v.fade);
+        self.knob(r, value, hover, v.fade);
+    }
+
+    fn knob(&self, r: Rect, value: f32, hover: bool, alpha: f32) {
+        let k = if hover { 7.0 } else { 5.0 };
+        let (cx, cy) = (r.x + r.w * value, r.y + r.h / 2.0);
+        self.fill(Rect::new(cx - k, cy - k, k * 2.0, k * 2.0), k, self.look.get().text, alpha);
+    }
+
+    /// Şarkı çubuğu: çalınan kısım dalga, kalan kısım düz çizgi.
+    fn wave(&self, r: Rect, value: f32, enabled: bool, v: &View) {
+        const STEP: f32 = 2.5;
+        let len = r.w * value.clamp(0.0, 1.0);
+        let mid = r.y + r.h / 2.0;
+        self.fill(Rect::new(r.x + len, r.y, r.w - len, r.h), 2.0, self.look.get().rail, v.fade);
+        let amp = 6.5 * v.energy;
+        let at = |x: f32| Vector2 { x: r.x + x, y: mid + wave_y(x, len, v.phase, amp) };
+        let mut x = 0.0;
+        while x < len {
+            let next = (x + STEP).min(len);
+            self.set(self.accent(v, x / r.w * 1.5 - v.phase * 0.03), v.fade);
+            unsafe { self.canvas().DrawLine(at(x), at(next), &self.brush, 3.0, &self.round) };
+            x = next;
+        }
+        if enabled {
+            self.knob(r, value.clamp(0.0, 1.0), v.hover == Some(Action::Seek), v.fade);
+        }
+    }
+
+    /// Şeritteki küçük ses çubukları.
+    fn bars(&self, v: &View, x: f32, mid: f32) {
+        for i in 0..4 {
+            let i = i as f32;
+            let swing = 0.5 + 0.5 * (v.phase * (0.9 + i * 0.23) + i * 1.7).sin();
+            let h = 3.0 + 13.0 * v.energy * swing;
+            let bar = Rect::new(x + i * 5.0, mid - h / 2.0, 3.0, h);
+            self.fill(bar, 1.5, self.accent(v, i * 0.18 - v.phase * 0.03), v.fade);
+        }
+    }
+
+    /// Renk noktaları; `right` sağ kenar, `mid` orta çizgi.
+    fn palette(&self, v: &View, right: f32, mid: f32, hits: &mut Vec<Hit>) {
+        const CELL: f32 = 20.0;
+        let left = right - CELL * Theme::ALL.len() as f32 + 5.0;
+        for (i, theme) in Theme::ALL.into_iter().enumerate() {
+            let area = Rect::new(left + i as f32 * CELL, mid - CELL / 2.0, CELL, CELL);
+            let action = Action::Color(theme);
+            let (cx, on) = (area.x + CELL / 2.0, v.hover == Some(action));
+            if theme == v.theme {
+                self.set(self.look.get().text, v.fade);
+                let ring = Rect::new(cx - 7.5, mid - 7.5, 15.0, 15.0);
+                unsafe { self.canvas().DrawRoundedRectangle(&rounded(ring, 7.5), &self.brush, 1.5, None) };
+            }
+            let k = if on { 6.0 } else { 4.5 };
+            if theme == Theme::Rainbow {
+                // Dilimler: gökkuşağı olduğu bir bakışta anlaşılsın.
+                let n = 9;
+                for s in 0..n {
+                    let t = (s as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                    let half = (1.0 - t * t).sqrt() * k;
+                    self.set(theme.color(s as f32 / n as f32), v.fade);
+                    let px = cx + t * k;
+                    let (a, b) = (Vector2 { x: px, y: mid - half }, Vector2 { x: px, y: mid + half });
+                    unsafe { self.canvas().DrawLine(a, b, &self.brush, 2.0 * k / n as f32 + 0.3, None) };
+                }
+            } else {
+                self.fill(Rect::new(cx - k, mid - k, k * 2.0, k * 2.0), k, theme.color(0.0), v.fade);
+            }
+            hits.push(Hit { area, track: area, action });
+        }
+    }
+
+    fn set(&self, c: [f32; 4], alpha: f32) {
+        unsafe { self.brush.SetColor(&color(c, alpha)) }
+    }
+
+    fn fill(&self, r: Rect, radius: f32, c: [f32; 4], alpha: f32) {
+        self.set(c, alpha);
+        unsafe { self.canvas().FillRoundedRectangle(&rounded(r, radius), &self.brush) }
+    }
+
+    fn width(&self, s: &str, font: &IDWriteTextFormat) -> f32 {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = self.write.CreateTextLayout(&wide, font, 1e5, 1e5).and_then(|l| l.GetMetrics(&mut m));
+        }
+        m.widthIncludingTrailingWhitespace
+    }
+
+    /// Sığan en büyük yazıyla yazar; uzun adlar küçülüp satırlara bölünür.
+    fn fitted(&self, s: &str, fonts: &[IDWriteTextFormat], r: Rect, c: [f32; 4], alpha: f32) {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let fits = |f: &&IDWriteTextFormat| unsafe {
+            let one_line = f.GetWordWrapping() == DWRITE_WORD_WRAPPING_NO_WRAP;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            self.write
+                .CreateTextLayout(&wide, *f, if one_line { 1e5 } else { r.w }, 1e5)
+                .and_then(|l| l.GetMetrics(&mut m))
+                .is_ok_and(|_| m.width <= r.w && m.height <= r.h)
+        };
+        if let Some(f) = fonts.iter().find(fits).or(fonts.last()) {
+            self.text(s, f, r, c, alpha);
+        }
+    }
+
+    fn text(&self, s: &str, font: &IDWriteTextFormat, r: Rect, c: [f32; 4], alpha: f32) {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        self.set(c, alpha);
+        unsafe {
+            self.canvas().DrawText(
+                &wide,
+                font,
+                &d2d(r),
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            )
+        }
+    }
+}
+
+/// Komşu noktaların ortalaması. Sonuç mat olur.
+fn blur(px: &[u8], w: usize, h: usize) -> Vec<u8> {
+    const R: isize = 2;
+    let mut out = vec![255u8; px.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 3];
+            for dy in -R..=R {
+                for dx in -R..=R {
+                    let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                    let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                    (0..3).for_each(|c| sum[c] += px[(sy * w + sx) * 4 + c] as u32);
+                }
+            }
+            (0..3).for_each(|c| out[(y * w + x) * 4 + c] = (sum[c] / 25) as u8);
+        }
+    }
+    out
+}
+
+/// 2613051 -> "2.613.051"
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(if english() { ',' } else { '.' });
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn heading(t: &Track) -> String {
+    match (t.title.is_empty(), t.artist.is_empty()) {
+        (true, _) => t.source.clone(),
+        (_, true) => t.title.clone(),
+        _ => format!("{} · {}", t.title, t.artist),
+    }
+}
+
+/// İnce çizgiyi tutmak kolay olsun diye tıklama alanı daha yüksektir.
+fn device(kind: BatteryKind) -> &'static str {
+    match kind {
+        BatteryKind::Mouse => "\u{E962}",
+        BatteryKind::Headphones => "\u{E7F6}",
+        BatteryKind::Keyboard => "\u{E92E}",
+        BatteryKind::Gamepad => "\u{E7FC}",
+        BatteryKind::Laptop => "\u{E7F8}",
+        BatteryKind::Other => "\u{E702}",
+    }
+}
+
+fn area(v: &View) -> Rect {
+    Rect::new(v.shape.left(), v.shape.y, v.shape.w, v.shape.h)
+}
+
+/// Nokta yuvarlak köşeli alanın içinde mi, kenardan biraz pay bırakarak.
+fn inside(p: (f32, f32), r: Rect, radius: f32) -> bool {
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let dx = ((p.0 - cx).abs() - (r.w / 2.0 - radius)).max(0.0);
+    let dy = ((p.1 - cy).abs() - (r.h / 2.0 - radius)).max(0.0);
+    dx.hypot(dy) < radius - 3.0
+}
+
+fn slider_hit(rail: Rect, action: Action) -> Hit {
+    Hit { area: Rect::new(rail.x - 8.0, rail.y - 10.0, rail.w + 16.0, rail.h + 20.0), track: rail, action }
+}
+
+fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+    let radius = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    D2D1_ROUNDED_RECT { rect: d2d(r), radiusX: radius, radiusY: radius }
+}
+
+/// Dosyanın simgesi, ön çarpımlı BGRA.
+pub(crate) fn file_icon(path: &str, side: i32) -> Option<Vec<u8>> {
+    unsafe {
+        let mut info = SHFILEINFOW::default();
+        let size = size_of::<SHFILEINFOW>() as u32;
+        let flags = SHGFI_ICON | SHGFI_LARGEICON;
+        let found = SHGetFileInfoW(&HSTRING::from(path), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut info), size, flags);
+        if found == 0 || info.hIcon.is_invalid() {
+            return None;
+        }
+        let header = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: -side,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(None, &header, DIB_RGB_COLORS, &mut bits, None, 0);
+        let pixels = bitmap.ok().and_then(|bitmap| {
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, bitmap.into());
+            let drawn = DrawIconEx(dc, 0, 0, info.hIcon, side, side, 0, None, DI_NORMAL).is_ok();
+            let _ = GdiFlush();
+            let mut px = std::slice::from_raw_parts(bits.cast::<u8>(), (side * side * 4) as usize).to_vec();
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bitmap.into());
+            // Eski tür simgelerde saydamlık bilgisi yoktur.
+            if px.chunks(4).all(|p| p[3] == 0) {
+                px.chunks_mut(4).filter(|p| p[..3] != [0; 3]).for_each(|p| p[3] = 255);
+            }
+            drawn.then_some(px)
+        });
+        let _ = DestroyIcon(info.hIcon);
+        pixels
+    }
+}
+
+fn fonts(factory: &IDWriteFactory) -> Result<Fonts> {
+    unsafe {
+        let make = |family: PCWSTR, weight, size, align| -> Result<IDWriteTextFormat> {
+            let f = factory.CreateTextFormat(
+                family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("tr-TR"),
+            )?;
+            f.SetTextAlignment(align)?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let dots = factory.CreateEllipsisTrimmingSign(&f)?;
+            let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+            f.SetTrimming(&trim, &dots)?;
+            Ok(f)
+        };
+        // Windows 10'da yeni yazı tipleri yoktur, eskileri aynı simgeleri taşır.
+        let mut all = None;
+        factory.GetSystemFontCollection(&mut all, false)?;
+        let has = |name: PCWSTR| {
+            let (mut at, mut found) = (0, Default::default());
+            all.as_ref().is_some_and(|a| a.FindFamilyName(name, &mut at, &mut found).is_ok() && found.as_bool())
+        };
+        let pick = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
+        let ui = pick(w!("Segoe UI Variable Text"), w!("Segoe UI"));
+        let glyphs = pick(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets"));
+        let (left, right, center) =
+            (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let (normal, semi) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        let wrapped = |weight, size| -> Result<IDWriteTextFormat> {
+            let f = make(ui, weight, size, left)?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            Ok(f)
+        };
+        Ok(Fonts {
+            small: make(ui, normal, 12.0, left)?,
+            small_right: make(ui, normal, 12.0, right)?,
+            body: make(ui, normal, 13.0, left)?,
+            title: make(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.0, left)?,
+            icon: make(glyphs, normal, 14.0, center)?,
+            icon_small: make(glyphs, normal, 11.0, center)?,
+            header: make(ui, semi, 12.0, left)?,
+            center: make(ui, normal, 12.0, center)?,
+            fit: vec![make(ui, semi, 18.0, left)?, wrapped(semi, 15.0)?, wrapped(semi, 12.0)?],
+            fit_strip: vec![make(ui, normal, 13.0, left)?, wrapped(normal, 11.0)?, make(ui, normal, 12.0, center)?],
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::{Desktop, Mix, Win};
+
+    fn sample() -> Snapshot {
+        let brave = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe";
+        let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let explorer = r"C:\Windows\explorer.exe";
+        let notepad = r"C:\Windows\notepad.exe";
+        // Tanıtım resimlerinde gerçek simge istenirse yeri dışarıdan verilir.
+        let blender = std::env::var("PCBAR_BLENDER").unwrap_or_else(|_| explorer.into());
+        let blender = blender.as_str();
+        let app = |name: &str, path: &str, mb: u64, cpu, windowed, closed| AppRow {
+            key: key_of(name),
+            name: name.into(),
+            path: path.into(),
+            mem: mb << 20,
+            cpu: Some(cpu),
+            windowed,
+            closed,
+        };
+        let win = |n, title: &str, path: &str| Win { hwnd: n, title: title.into(), path: path.into() };
+        let mix = |name: &str, path: &str, value, muted| {
+            Mix { key: key_of(name), name: name.into(), path: path.into(), value, muted, shown: true }
+        };
+        Snapshot {
+            desktops: vec![
+                Desktop {
+                    name: format!("{} 1", t("Masaüstü")),
+                    current: true,
+                    windows: vec![win(1, if english() { "Night Drive - Brave" } else { "Gece Yolu - Brave" }, brave), win(2, "Inbox - Edge", edge)],
+                    ..Default::default()
+                },
+                Desktop { name: "Blender".into(), windows: vec![win(3, if english() { "scene.blend" } else { "sahne.blend" }, blender)], ..Default::default() },
+                Desktop { name: format!("{} 3", t("Masaüstü")), windows: vec![], ..Default::default() },
+            ],
+            apps: vec![
+                app("Edge", edge, 3460, 2.0, true, false),
+                app("Blender", blender, 2155, 67.0, true, false),
+                app("Brave", brave, 2095, 4.0, true, false),
+                app("Explorer", explorer, 613, 1.0, false, false),
+                app("Notepad", notepad, 0, 0.0, false, true),
+            ],
+            mixer: vec![
+                mix("Brave", brave, 0.8, false),
+                mix("Edge", edge, 0.5, true),
+                mix(t("Sistem sesleri"), "Sistem sesleri", 1.0, false),
+            ],
+        }
+    }
+
+    /// Bütün halleri ekran açmadan çizer ve bakılabilsin diye target/goruntu içine yazar.
+    #[test]
+    fn renders_every_mode() {
+        // Tanıtım resimleri için: PCBAR_DIL=en cargo test renders
+        lang::set_english(std::env::var("PCBAR_DIL").is_ok_and(|l| l == "en"));
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, Default::default());
+        }
+        let side = cover::SIDE as usize;
+        let pixels = (0..side * side).flat_map(|i| [(i / side * 2) as u8, 70, (i % side * 2) as u8, 255]).collect();
+        let track = Track {
+            title: if english() { "Night Drive" } else { "Gece Yolu" }.into(),
+            artist: if english() { "Sample Artist" } else { "Örnek Sanatçı" }.into(),
+            source: "Brave".into(),
+            dur: 225.0,
+            playing: true,
+            can_seek: true,
+            cover: Some(Arc::new(Cover { pixels })),
+            ..Default::default()
+        };
+        // YouTube başlıklarının üst sınırı 100 karakter.
+        let title = "Çok uzun bir şarkı adı ğüşiöç İstanbul'da bir gece daha (Resmi Video) [4K] ft. Konuk Sanatçı, Canlı!";
+        let long = Track { title: title.into(), cover: None, ..track.clone() };
+        let (full, empty) = (sample(), Snapshot::default());
+        let mut crowded = sample();
+        for i in 0..14 {
+            let w = Win { hwnd: 100 + i, title: format!("Pencere {i}"), path: String::new() };
+            crowded.desktops[1].windows.push(w);
+        }
+        std::fs::create_dir_all("target/goruntu").unwrap();
+        let (blue, calm, loud) = (Theme::Blue, 0.0, 0.8);
+        let cases = [
+            ("1-cizgi", Mode::Line, Some(&track), &full, blue, calm, None),
+            ("2-serit", Mode::Strip, Some(&track), &full, Theme::Green, loud, None),
+            ("3-panel", Mode::Panel, Some(&track), &full, blue, loud, None),
+            ("4-uzun", Mode::Panel, Some(&long), &full, Theme::Rainbow, loud, Some("Explorer")),
+            ("5-serit-uzun", Mode::Strip, Some(&long), &full, Theme::Pink, loud, None),
+            ("6-bos", Mode::Panel, None, &empty, Theme::Orange, calm, None),
+            ("7-kalabalik", Mode::Panel, Some(&track), &crowded, Theme::Purple, loud, Some("Brave")),
+            ("8-ara", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("9-sure", Mode::Panel, Some(&track), &full, Theme::Blue, loud, None),
+            ("10-raf", Mode::Panel, Some(&track), &full, Theme::Green, loud, None),
+            ("11-raf-bos", Mode::Panel, Some(&track), &full, Theme::Pink, loud, None),
+            ("12-tema", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("13-acik", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("14-duvar", Mode::Panel, Some(&track), &full, Theme::Orange, loud, None),
+            ("15-tasima", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("17-render", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("18-serit-render", Mode::Strip, Some(&track), &full, Theme::Orange, loud, None),
+            ("19-haber", Mode::Strip, Some(&track), &full, Theme::Green, calm, None),
+            ("16-cam", Mode::Panel, Some(&track), &full, Theme::Blue, loud, None),
+        ];
+        let bat = |name: &str, kind, percent, charging| Battery { name: name.into(), kind, percent, charging };
+        let full_batteries = [
+            bat("Model O", BatteryKind::Mouse, 93, true),
+            bat("FreeBuds 6i", BatteryKind::Headphones, 100, false),
+        ];
+        let low = [bat("Model O", BatteryKind::Mouse, 12, false), full_batteries[1].clone()];
+        let player = |id: &str, playing| Player { id: id.into(), name: app_name(id), playing };
+        let players = [player("Brave", true), player("Spotify.exe", false)];
+        let item = |kind, name: &str, target: &str| Item { kind, name: name.into(), target: target.into() };
+        let (file, folder) = if english() { ("scene.blend", "Projects") } else { ("sahne.blend", "Projeler") };
+        let blender_exe = std::env::var("PCBAR_BLENDER").unwrap_or_else(|_| r"C:\Windows\explorer.exe".into());
+        let items = [
+            item(Kind::Window(5), file, blender_exe.as_str()),
+            item(Kind::File, file, &format!(r"D:\{folder}\{file}")),
+            item(Kind::Folder, folder, &format!(r"D:\{folder}")),
+            item(Kind::Setting, t("Ses"), "ms-settings:sound"),
+        ];
+        let levels = std::array::from_fn(|i| 0.85 - 0.6 * ((i as f32 * 0.5).sin() * 0.5 + 0.5) - i as f32 * 0.006);
+        let job = Job {
+            state: crate::blender::State::Running,
+            file: "sahne.blend".into(),
+            animated: true,
+            frame: 105,
+            first: 1,
+            last: 250,
+            step: 1,
+            part: 0.4,
+            started: 1000.0,
+        };
+        let results = Results { total: 1510, files: Some(2_613_051), millis: 31.0, ready: true, ..Default::default() };
+        let mut log = Log::default();
+        for i in 0..7 {
+            log.add(155_500 + i, r"C:\Program Files\Blender\blender.exe", 2000 + 1500 * i as u32);
+            log.add(155_500 + i, r"C:\Windows\explorer.exe", 900 + 300 * (i as u32 % 3));
+            log.add(155_500 + i, usage::RENDER, 1800);
+            log.add(155_500 + i, r"arka:C:\Windows\explorer.exe", 14_000);
+            log.add(155_500 + i, r"arka:C:\Windows\notepad.exe", 5000);
+        }
+        let shelf: Vec<String> = [r"C:\Windows\notepad.exe", r"C:\Windows\win.ini", r"C:\Windows\Web"].map(Into::into).to_vec();
+        for (name, mode, track, system, theme, energy, confirm) in cases {
+            let rows = ROWS;
+            let r = Renderer::new(2.0).unwrap();
+            let s = mode.shape(rows);
+            let v = View {
+                shape: s,
+                mode,
+                fade: 1.0,
+                track,
+                pos: 142.0,
+                volume: Level { value: 0.6, muted: false },
+                hover: Some(Action::Go(1)),
+                theme,
+                phase: 2.0,
+                energy,
+                system,
+                confirm: confirm.map(key_of),
+                rows,
+                batteries: match name {
+                    "6-bos" => &[],
+                    "1-cizgi" | "4-uzun" | "5-serit-uzun" => &low,
+                    _ => &full_batteries,
+                },
+                tab: match name {
+                    "8-ara" => Tab::Search,
+                    "9-sure" => Tab::Usage,
+                    "10-raf" | "11-raf-bos" => Tab::Shelf,
+                    "12-tema" => Tab::Look,
+                    _ => Tab::Home,
+                },
+                skin: match name {
+                    "13-acik" => Skin::Light,
+                    "14-duvar" => Skin::Wallpaper,
+                    "16-cam" => Skin::Glass,
+                    _ => Skin::Dark,
+                },
+                paper: [0.25, 0.30, 0.85],
+                players: &players,
+                shown: Some("Brave"),
+                swipe: 0.0,
+                carry: (name == "15-tasima").then(|| Carry {
+                    win: &full.desktops[0].windows[0],
+                    at: (560.0, 260.0),
+                    over: Some(1),
+                }),
+                query: if name == "8-ara" { &file[..5] } else { "" },
+                items: &items,
+                results: &results,
+                selected: 1,
+                scroll: 0,
+                hotkey: true,
+                usage: &log,
+                today: 155_506,
+                week: false,
+                shelf: if name == "10-raf" { &shelf } else { &[] },
+                moving: false,
+                drop_over: false,
+                scrolls: if name == "7-kalabalik" { [0, 0, 5, 0, 0] } else { [0; 5] },
+                blender_on: Some(true),
+                autostart: false,
+                effect: match name {
+                    "2-serit" | "3-panel" | "13-acik" => Effect::Cover,
+                    "7-kalabalik" | "14-duvar" => Effect::Sound,
+                    "9-sure" | "17-render" => Effect::Stars,
+                    _ => Effect::Off,
+                },
+                tones: [[0.62, 0.26, 0.12], [0.35, 0.12, 0.30]],
+                levels: &levels,
+                render: ["1-cizgi", "17-render", "18-serit-render"].contains(&name).then_some(&job),
+                now: 1700.0,
+                notice: (name == "19-haber").then_some("Render bitti: sahne.blend · 12 dk"),
+            };
+            let home = v.tab == Tab::Home;
+            let hits = r.draw(&v).unwrap();
+            for h in &hits {
+                assert!(h.area.x >= s.left() && h.area.x + h.area.w <= s.left() + s.w, "{name} {:?}", h.action);
+                assert!(h.area.y >= s.y && h.area.y + h.area.h <= s.y + s.h, "{name} {:?}", h.action);
+            }
+            let has = |a: Action| hits.iter().any(|h| h.action == a);
+            let told = v.notice.is_some();
+            assert_eq!(has(Action::Toggle), track.is_some() && mode != Mode::Line && home && !told, "{name}");
+            let song = Action::SongVolume(key_of("Brave"));
+            assert_eq!(has(song), track.is_some() && mode == Mode::Panel && home, "{name}");
+            assert_eq!(has(Action::Tab(Tab::Look)), mode == Mode::Panel, "{name}");
+            assert_eq!(has(Action::ResultFolder(1)), name == "8-ara", "{name}");
+            assert_eq!(has(Action::ShelfItem(2)), name == "10-raf", "{name}");
+            if mode == Mode::Panel && home && !system.apps.is_empty() {
+                assert!(has(Action::OpenApp(key_of("Notepad"))) && has(Action::Desktop(2)));
+                // Kaydırılan masaüstünde baştakiler görünmez, sonrakiler görünür.
+                let scrolled = name == "7-kalabalik";
+                assert_eq!((has(Action::Go(3)), has(Action::Go(105))), (!scrolled, scrolled), "{name}");
+                // Kapatma düğmesi satırın üstünde kalmalı, yoksa tıklama pencereye gider.
+                let at = |a: Action| hits.iter().position(|h| h.action == a).unwrap();
+                assert!(at(Action::CloseWindow(1)) > at(Action::Go(1)));
+            }
+            if mode == Mode::Panel && home {
+                let copy = || unsafe {
+                    std::slice::from_raw_parts(r.bits, (r.size.cx * r.size.cy * 4) as usize).to_vec()
+                };
+                let before = copy();
+                r.animate(&v, 0).unwrap();
+                r.animate(&v, 1).unwrap();
+                assert!(before == copy(), "{name}: hareketli kare tam çizimle aynı olmalı");
+            }
+            let len = (r.size.cx * r.size.cy * 4) as usize;
+            let px = unsafe { std::slice::from_raw_parts(r.bits, len) };
+            assert_eq!(px[3], 0, "köşe saydam olmalı ki tıklama alta geçsin");
+            assert!(px.iter().skip(3).step_by(4).any(|a| *a > 150), "{name} boş çizildi");
+            write_bmp(&format!("target/goruntu/{name}.bmp"), px, r.size);
+        }
+    }
+
+    fn write_bmp(path: &str, px: &[u8], size: SIZE) {
+        let mut out = b"BM".to_vec();
+        out.extend((54 + px.len() as u32).to_le_bytes());
+        out.extend([0; 4]);
+        out.extend(54u32.to_le_bytes());
+        out.extend(40u32.to_le_bytes());
+        out.extend(size.cx.to_le_bytes());
+        out.extend((-size.cy).to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(32u16.to_le_bytes());
+        out.extend([0; 24]);
+        // Açık gri zemin üstüne bindir.
+        for p in px.chunks(4) {
+            let k = (255 - p[3] as u32) * 200 / 255;
+            out.extend([p[0], p[1], p[2]].map(|c| (c as u32 + k).min(255) as u8));
+            out.push(255);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+}

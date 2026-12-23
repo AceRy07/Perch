@@ -1,0 +1,98 @@
+<div align="center">
+
+# PCBar
+
+**A thin line at the top of your Windows screen. Point at it for your music, click it for everything else.**
+
+[Türkçe](README.tr.md) · [Download](../../releases/latest) · [MIT licence](LICENSE)
+
+![The panel](docs/panel.png)
+
+</div>
+
+One small `.exe`, written in Rust. No installer, no account, no web view.
+While it is a line it uses no measurable processor time.
+
+![The closed strip](docs/strip.png)
+
+## What it does
+
+| | |
+|---|---|
+| **Music** | Cover, title, seek, and the volume of *only* the app that is playing. Swipe the cover to switch between players. |
+| **Volume mixer** | Every app has its own slider and mute button. |
+| **Apps** | What uses the most memory, with a button to close and reopen it. |
+| **Virtual desktops** | What is open on each one. Click to go there, or drag a window to another desktop while you stay where you are. |
+| **Search** (Alt+Space) | Every file on your drives by name, in milliseconds. Also apps, settings and open windows. |
+| **Batteries** | Wireless mice, headphones, controllers and your laptop. The line turns orange when one is low. |
+| **Screen time** | Today and the last 7 days, in front and in the background. |
+| **File shelf** | Drop files on the line, drag them out somewhere else. |
+| **Blender** | The line fills up while a render runs, and tells you when it is done. |
+| **Looks** | Four themes, six colours, and backgrounds that move with the sound. |
+
+![Backgrounds](docs/looks.png)
+
+## Install
+
+1. Download `PCBar.exe` from the [latest release](../../releases/latest).
+2. Put it in a folder of its own. It keeps its settings next to itself.
+3. Open it. Windows may say it does not know the app, because it is not signed: **More info**, then **Run anyway**.
+
+Right-click the bar to start it with Windows or to quit. To remove it, turn off
+*Start with Windows* and *Blender progress*, quit, and delete the folder.
+
+Made for Windows 11 on x64. It is written to run on Windows 10 as well, but
+that has not been tried yet: please [tell us](../../issues) how it goes.
+
+## Which batteries can it show?
+
+It does not matter if the battery is rechargeable or not, only whether the
+device reports its level.
+
+| Device | Tested |
+|---|---|
+| Bluetooth headphones, mice and keyboards that report to Windows | reading works, more models welcome |
+| Glorious Model O, O-, D and D- Wireless | Model O |
+| Logitech with a Lightspeed, Unifying or Bolt receiver (HID++ 2.0) | not yet |
+| Razer wireless mice and keyboards | not yet |
+| Xbox compatible wireless controllers, in four steps | not yet |
+| Laptops | not yet |
+
+*Not yet* means it was written from public documentation and tested against a
+simulated device, not on real hardware. If you own one, an
+[issue](../../issues) saying whether it works helps a lot.
+
+Some cheap 2.4 GHz devices never report a level, so no app can show it. Adding
+a brand is one function in [`src/devices.rs`](src/devices.rs).
+
+## Privacy
+
+PCBar never goes online. What it keeps stays in its own folder: settings, the
+list of file names for search, screen time, the shelf, and the last things you
+opened. Delete the folder and it is all gone.
+
+## Good to know
+
+- Moving windows between desktops uses a part of Windows that is not
+  documented. If an update changes it, only that feature stops.
+- Files added while PCBar was closed show up in search after its next scan.
+- An app must show its music to Windows to appear. Spotify and browsers do.
+
+## Build it
+
+You need [Rust](https://rustup.rs) with the Visual Studio C++ build tools.
+
+```powershell
+cargo test
+cargo build --release
+```
+
+`target\release\pcbar.exe` is the app. The code comments are in Turkish. The
+words on screen are in [`src/lang.rs`](src/lang.rs).
+
+## Thanks
+
+[mxw](https://github.com/korkje/mxw), [OpenRazer](https://github.com/openrazer/openrazer)
+and the Linux HID++ driver for documenting how these devices talk, and
+[VirtualDesktop](https://github.com/MScholtes/VirtualDesktop) for the desktop
+interfaces. PCBar is not connected to any of the brands named here.

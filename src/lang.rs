@@ -1,0 +1,164 @@
+//! Türkçe ve İngilizce. Koddaki metinler Türkçedir, İngilizcesi buradaki
+//! tablodan gelir. Yeni dil eklemek için tabloya bir sütun yeter.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::Globalization::GetUserDefaultLocaleName;
+
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+
+const TABLE: &[(&str, &str)] = &[
+    ("7 gün", "7 days"),
+    ("Açık", "Light"),
+    ("Açık pencere", "Open window"),
+    ("Aç", "Open"),
+    ("Ağ ve internet", "Network & internet"),
+    ("Arka plan", "Background"),
+    ("Başlangıç uygulamaları", "Startup apps"),
+    ("Bildirimler", "Notifications"),
+    ("Bir şey bulunamadı.", "Nothing found."),
+    ("Birkaç saniye sürebilir", "This can take a few seconds"),
+    ("Blender takibi", "Blender progress"),
+    ("Bluetooth ve cihazlar", "Bluetooth & devices"),
+    ("Boş", "Empty"),
+    ("Bu bilgisayar", "This PC"),
+    ("Bugün", "Today"),
+    ("Cam", "Glass"),
+    ("Çar", "Wed"),
+    ("Cmt", "Sat"),
+    ("Cum", "Fri"),
+    ("Depolama", "Storage"),
+    ("Dil", "Language"),
+    ("Dil ve bölge", "Language & region"),
+    ("Diskler ilk kez taranıyor…", "Scanning your drives for the first time…"),
+    ("Dosyaları ekranın üstündeki çizgiye sürükle, burada bekler.", "Drag files onto the line at the top of the screen. They wait here."),
+    ("Duvar kağıdı", "Wallpaper"),
+    ("Ekran", "Display"),
+    ("Fare", "Mouse"),
+    ("Gece ışığı", "Night light"),
+    ("Gizlilik ve güvenlik", "Privacy & security"),
+    ("Görev çubuğu", "Taskbar"),
+    ("Güç ve pil", "Power & battery"),
+    ("Hazırlanıyor…", "Getting ready…"),
+    ("Hepsini sürükle", "Drag all"),
+    ("Kapak rengi", "Cover colors"),
+    ("Kapalı", "Off"),
+    ("Kapat?", "Close?"),
+    ("Kare", "Frame"),
+    ("Kişiselleştirme", "Personalization"),
+    ("Klavye", "Keyboard"),
+    ("Kopyala", "Copy"),
+    ("Koyu", "Dark"),
+    ("Kumanda", "Controller"),
+    ("Masaüstü", "Desktop"),
+    ("Müzik çalmıyor", "Nothing playing"),
+    ("Oynat'a basınca açılır", "Press play to open it"),
+    ("Oyun modu", "Game Mode"),
+    ("PCBar'ı kapat", "Quit PCBar"),
+    ("Paz", "Sun"),
+    ("Per", "Thu"),
+    ("Pil bildiren cihaz yok", "No battery devices"),
+    ("Pzt", "Mon"),
+    ("Render bitti", "Render finished"),
+    ("Render yarıda kesildi", "Render stopped early"),
+    ("Sal", "Tue"),
+    ("Saymaya yeni başladı. Birkaç dakika sonra burada görünür.", "Just started counting. Check back in a few minutes."),
+    ("Ses", "Sound"),
+    ("Ses dalgası", "Sound wave"),
+    ("Ses karıştırıcı", "Volume mixer"),
+    ("Sistem hakkında", "About this PC"),
+    ("Sistem sesleri", "System sounds"),
+    ("Son açtıkların burada görünecek.", "Things you open will show up here."),
+    ("Spotify açılıyor…", "Opening Spotify…"),
+    ("Spotify kapalı", "Spotify is closed"),
+    ("Spotify veya tarayıcıda bir şey açınca burada görünür.", "Play something in Spotify or your browser."),
+    ("Tarih ve saat", "Date & time"),
+    ("Taşı", "Move"),
+    ("Tema", "Theme"),
+    ("Temizle", "Clear"),
+    ("Tüm bilgisayar", "Whole PC"),
+    ("Uygulama", "App"),
+    ("Uygulama, dosya veya ayar ara", "Search apps, files and settings"),
+    ("Uygulama, dosya veya ayar ara  (Alt+Boşluk)", "Search apps, files and settings  (Alt+Space)"),
+    ("Uygulamalar", "Apps"),
+    ("Varsayılan uygulamalar", "Default apps"),
+    ("Vurgu rengi", "Accent color"),
+    ("Windows Update", "Windows Update"),
+    ("Windows ayarı", "Windows setting"),
+    ("Windows açılınca başlat", "Start with Windows"),
+    ("Wi-Fi", "Wi-Fi"),
+    ("Yazıcılar", "Printers"),
+    ("Yıldızlar", "Stars"),
+    ("Yok", "None"),
+    ("Yüklü uygulamalar", "Installed apps"),
+    ("Zorla kapat?", "Force quit?"),
+    ("arkada", "background"),
+    ("açık", "on"),
+    ("dk", "min"),
+    ("dosya hazır", "files ready"),
+    ("dosya rafta", "on the shelf"),
+    ("kaldı", "left"),
+    ("kapalı", "off"),
+    ("sa", "h"),
+    ("sn", "s"),
+    ("sonuç", "results"),
+];
+
+pub fn t(text: &'static str) -> &'static str {
+    if !english() {
+        return text;
+    }
+    TABLE.iter().find(|p| p.0 == text).map_or(text, |p| p.1)
+}
+
+/// Yüzde işareti Türkçede önde durur.
+pub fn percent(n: f32) -> String {
+    if english() { format!("{n:.0}%") } else { format!("%{n:.0}") }
+}
+
+pub fn english() -> bool {
+    ENGLISH.load(Ordering::Relaxed)
+}
+
+pub fn set_english(on: bool) {
+    ENGLISH.store(on, Ordering::Relaxed);
+}
+
+/// Seçim yapılmadıysa Windows'un bölge ayarına bakılır.
+pub fn windows_is_turkish() -> bool {
+    let mut name = [0u16; 85];
+    let n = unsafe { GetUserDefaultLocaleName(&mut name) }.max(0) as usize;
+    String::from_utf16_lossy(&name[..n.min(85)]).to_lowercase().starts_with("tr")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Kodda `t("...")` ile geçen her metnin çevirisi olmalı.
+    #[test]
+    fn every_text_is_translated() {
+        let mut missing = Vec::new();
+        for file in std::fs::read_dir("src").unwrap().flatten() {
+            let code = std::fs::read_to_string(file.path()).unwrap();
+            for part in code.split(" t(\"").skip(1).chain(code.split("(t(\"").skip(1)).chain(code.split("{t(\"").skip(1)) {
+                let text = part.split('"').next().unwrap();
+                if !TABLE.iter().any(|p| p.0 == text) && text != "..." {
+                    missing.push(text.to_string());
+                }
+            }
+        }
+        for (name, ..) in crate::search::SETTINGS {
+            if !TABLE.iter().any(|p| p.0 == name) {
+                missing.push(name.to_string());
+            }
+        }
+        assert!(missing.is_empty(), "çevirisi yok: {missing:?}");
+    }
+
+    #[test]
+    fn no_repeats() {
+        for (i, a) in TABLE.iter().enumerate() {
+            assert!(TABLE[i + 1..].iter().all(|b| b.0 != a.0), "iki kez: {}", a.0);
+        }
+    }
+}

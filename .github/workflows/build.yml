@@ -1,0 +1,41 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      # These two read the real desktop and Start menu, which a build machine lacks.
+      - run: cargo test --locked -- --skip reads_this_computer --skip lists_installed_apps
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PCBar
+          path: target/release/pcbar.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PCBar
+      - run: |
+          Rename-Item pcbar.exe PCBar.exe
+          (Get-FileHash PCBar.exe -Algorithm SHA256).Hash | Out-File PCBar.exe.sha256 -Encoding ascii
+          gh release create $env:GITHUB_REF_NAME PCBar.exe PCBar.exe.sha256 --repo $env:GITHUB_REPOSITORY --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
