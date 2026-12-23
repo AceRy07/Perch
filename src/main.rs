@@ -29,6 +29,7 @@ mod search;
 mod settings;
 mod shelf;
 mod site;
+mod sound;
 #[cfg(test)]
 mod stress;
 mod system;
@@ -58,17 +59,17 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::DataExchange::AddClipboardFormatListener;
-use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, TerminateProcess};
+use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, HSTRING, Result, w};
+use windows::core::{BOOL, HSTRING, PWSTR, Result, w};
 
 #[cfg(feature = "nobetci")]
 #[global_allocator]
@@ -88,6 +89,7 @@ const QUIT_WAIT: u64 = 60;
 const QUIT_FOR: u64 = 300;
 const WM_FOCUS: u32 = WM_APP + 10;
 const WM_NOTION: u32 = WM_APP + 11;
+const WM_SOUND_FILE: u32 = WM_APP + 12;
 const NOTION_SITE: &str = "https://app.notion.com/developers/connections";
 /// Cevaplanmayan soru şeritte bu kadar kalır, sonra yeniden sorulur.
 const ASK_FOR: Duration = Duration::from_secs(25);
@@ -206,6 +208,7 @@ struct App {
     scrolls: [usize; 5],
     blender_on: Option<bool>,
     autostart: bool,
+    sound: sound::Sound,
     ticks: u32,
     /// Dalga için çizilen kare sayısı.
     frames: u32,
@@ -363,6 +366,7 @@ impl App {
             scrolls: self.scrolls,
             blender_on: self.blender_on,
             autostart: self.autostart,
+            sound: &self.sound,
             batteries: &self.batteries,
             tab: self.tab,
             skin: self.skin,
@@ -919,9 +923,7 @@ impl App {
         }
         *at = Some(Instant::now());
         self.check_fullscreen();
-        unsafe {
-            let _ = MessageBeep(MB_ICONASTERISK);
-        }
+        self.sound.play();
         if self.mode == Mode::Line {
             self.go(Mode::Strip);
         }
@@ -999,18 +1001,14 @@ impl App {
         let now = blender::now();
         self.show_ask();
         if let Some(event) = self.focus.tick(now) {
-            unsafe {
-                let _ = MessageBeep(MB_ICONASTERISK);
-            }
+            self.sound.play();
             self.on_focus(Some(event));
         }
         self.check_quitting();
         self.check_race();
         self.sync_order();
         if let Some(total) = self.timer.finished(now) {
-            unsafe {
-                let _ = MessageBeep(MB_ICONASTERISK);
-            }
+            self.sound.play();
             self.tell(format!("{}: {}", lang::t("Süre doldu"), usage::fmt_secs(total)));
         }
         if let Some(text) = self.todos.due(now) {
@@ -1710,6 +1708,11 @@ impl App {
                 start_with_windows(!self.autostart);
                 self.autostart = starts_with_windows();
             }
+            Action::Sound(sound::Choice::Own) => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_SOUND_FILE, WPARAM(0), LPARAM(0));
+            },
+            Action::Sound(choice) => self.sound.choose(choice),
+            Action::SoundEverywhere => self.sound.toggle_everywhere(),
             Action::Effect(effect) => {
                 self.effect = effect;
                 settings::save(self.theme, self.skin, effect);
@@ -1775,9 +1778,7 @@ impl App {
         match &mut self.notice {
             Some((_, at @ None)) if !self.hidden && self.mode != Mode::Panel => {
                 *at = Some(Instant::now());
-                unsafe {
-                    let _ = MessageBeep(MB_ICONASTERISK);
-                }
+                self.sound.play();
                 if self.mode == Mode::Line {
                     self.go(Mode::Strip);
                 }
@@ -1896,6 +1897,28 @@ fn switch_desktop(steps: i32) {
 
 fn point(l: LPARAM) -> (i32, i32) {
     ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32)
+}
+
+/// Dosya penceresi kapanana kadar döner, o yüzden uygulama kilitli değilken açılır.
+fn pick_sound(hwnd: HWND) {
+    let mut path = [0u16; 1024];
+    let mut ask = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: w!("WAV\0*.wav\0"),
+        lpstrFile: PWSTR(path.as_mut_ptr()),
+        nMaxFile: path.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut ask) }.as_bool() {
+        let n = path.iter().position(|c| *c == 0).unwrap_or(path.len());
+        let path = String::from_utf16_lossy(&path[..n]);
+        with_app(|a| {
+            a.sound.choose_file(path);
+            a.redraw();
+        });
+    }
 }
 
 /// Ctrl+V; odak kullanıcının penceresinde olduğu için oraya yapışır.
@@ -2079,6 +2102,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_NOTION => with_app(App::on_notion),
         WM_CLIPBOARDUPDATE => with_app(App::on_clipboard),
         WM_CLIP => with_app(App::on_arrived),
+        WM_SOUND_FILE => {
+            pick_sound(hwnd);
+            Some(())
+        }
         WM_CAPTURE => {
             start_capture(hwnd, [Want::Area, Want::Text, Want::Color][wp.0.min(2)]);
             Some(())
@@ -2280,6 +2307,7 @@ fn main() -> Result<()> {
             scrolls: [0; 5],
             blender_on: None,
             autostart: false,
+            sound: sound::Sound::load(),
             ticks: 0,
             frames: 0,
             batteries: Vec::new(),

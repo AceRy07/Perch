@@ -14,6 +14,7 @@ use crate::report::{Calendar, Race, Report, WEEKS, month_name};
 use crate::rules::{Rules, Verdict, exe_of};
 use crate::search::{Item, Kind, Results};
 use crate::shelf;
+use crate::sound::{Choice, Sound};
 use crate::system::{AppRow, Snapshot, Win};
 use crate::usage::{self, Log};
 use crate::volume::Level;
@@ -68,6 +69,9 @@ pub enum Action {
     ShelfClear,
     ShelfMove(bool),
     Skin(Skin),
+    Sound(Choice),
+    /// Seçilen ses Windows bildirimlerinde de çalsın.
+    SoundEverywhere,
     Effect(Effect),
     English(bool),
     /// Panodan seçilen, önceki pencereye yapışır.
@@ -278,6 +282,7 @@ pub struct View<'a> {
     pub scrolls: [usize; 5],
     pub blender_on: Option<bool>,
     pub autostart: bool,
+    pub sound: &'a Sound,
     pub effect: Effect,
     /// Kapağın iki rengi; şarkı değişince yavaşça geçer.
     pub tones: [[f32; 3]; 2],
@@ -2127,16 +2132,16 @@ impl Renderer {
             }
             hits.push(Hit { area: r, track: r, action });
         }
-        self.text(t("Vurgu rengi"), &self.fonts.header, Rect::new(x, y + 184.0, 200.0, 24.0), look.muted, f);
-        self.palette(v, x + 120.0, y + 224.0, hits);
-        self.text(t("Arka plan"), &self.fonts.header, Rect::new(x + 290.0, y + 184.0, 200.0, 24.0), look.muted, f);
+        self.text(t("Vurgu rengi"), &self.fonts.header, Rect::new(x, y + 168.0, 200.0, 24.0), look.muted, f);
+        self.palette(v, x + 120.0, y + 206.0, hits);
+        self.text(t("Arka plan"), &self.fonts.header, Rect::new(x + 290.0, y + 168.0, 200.0, 24.0), look.muted, f);
         let mut at = x + 290.0;
         for e in Effect::ALL {
             let w = if e == Effect::Off { 56.0 } else { 100.0 };
-            self.pill(e.title(), Action::Effect(e), e == v.effect, Rect::new(at, y + 211.0, w, 26.0), v, hits);
+            self.pill(e.title(), Action::Effect(e), e == v.effect, Rect::new(at, y + 193.0, w, 26.0), v, hits);
             at += w + 8.0;
         }
-        let row = y + 262.0;
+        let row = y + 236.0;
         self.text(t("Dil"), &self.fonts.header, Rect::new(x, row, 60.0, 26.0), look.muted, f);
         self.pill("Türkçe", Action::English(false), !english(), Rect::new(x + 84.0, row, 70.0, 26.0), v, hits);
         self.pill("English", Action::English(true), english(), Rect::new(x + 162.0, row, 70.0, 26.0), v, hits);
@@ -2144,6 +2149,14 @@ impl Renderer {
         if let Some(on) = v.blender_on {
             self.switch(t("Blender takibi"), Action::BlenderTrack, on, x + 540.0, row, 120.0, v, hits);
         }
+        let row = row + 38.0;
+        self.text(t("Bildirim sesi"), &self.fonts.header, Rect::new(x, row, 110.0, 26.0), look.muted, f);
+        for (i, c) in Choice::ALL.into_iter().enumerate() {
+            let r = Rect::new(x + 116.0 + i as f32 * 89.0, row, 83.0, 26.0);
+            self.pill(c.title(), Action::Sound(c), c == v.sound.choice, r, v, hits);
+        }
+        let everywhere = t("Windows bildirimlerinde de kullan");
+        self.switch(everywhere, Action::SoundEverywhere, v.sound.everywhere, x + 116.0, row + 32.0, 236.0, v, hits);
     }
 
     fn transport(&self, v: &View, t: &Track, x: f32, y: f32, hits: &mut Vec<Hit>) {
@@ -2847,6 +2860,7 @@ mod tests {
                 scrolls: if name == "7-kalabalik" { [0, 0, 5, 0, 0] } else { [0; 5] },
                 blender_on: Some(true),
                 autostart: false,
+                sound: &Sound::default(),
                 effect: match name {
                     "2-serit" | "3-panel" | "13-acik" => Effect::Cover,
                     "7-kalabalik" | "14-duvar" => Effect::Sound,
