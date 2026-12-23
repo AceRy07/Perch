@@ -205,6 +205,21 @@ const TABLE: &[(&str, &str)] = &[
     ("Mola bitti, derse dön", "Break over, back to work"),
     ("Mola ver", "Take a break"),
     ("Takvim", "Calendar"),
+    ("Ada", "Island"),
+    ("Canlı ada", "Your island"),
+    ("ev", "houses"),
+    ("ağaç", "trees"),
+    ("çiçeklik", "flower beds"),
+    ("Yelkenli", "Sailing boat"),
+    ("Deniz feneri", "Lighthouse"),
+    ("Yel değirmeni", "Windmill"),
+    ("Kale", "Castle"),
+    ("Fırtına var, son planı erken bıraktın. Yeni bir ders havayı açar.", "There is a storm: you quit your last plan early. A new lesson clears the sky."),
+    ("Hava kapalı, son görevi atladın.", "It is cloudy: you skipped the last task."),
+    ("Ders sürüyor, adan büyüyor.", "You are studying and your island is growing."),
+    ("Adan boş. İlk dersinle büyümeye başlar.", "Your island is empty. It starts growing with your first lesson."),
+    ("Hava açık.", "The sky is clear."),
+    ("Bırakırsan adanda fırtına çıkar.", "If you quit, a storm hits your island."),
     ("Çalışma takvimi", "Study calendar"),
     ("Bir güne tıkla, raporu açılsın.", "Click a day to open its report."),
     ("Bu hafta", "This week"),
@@ -268,6 +283,11 @@ pub fn start_mode(name: &str) -> String {
     }
 }
 
+/// Sabit listelerdeki adlar için; metin tabloda olmalı.
+pub fn translate(text: &'static str) -> &'static str {
+    t(text)
+}
+
 /// Yüzde işareti Türkçede önde durur.
 pub fn percent(n: f32) -> String {
     if english() { format!("{n:.0}%") } else { format!("%{n:.0}") }
@@ -296,7 +316,8 @@ mod tests {
     #[test]
     fn every_text_is_translated() {
         let mut missing = Vec::new();
-        for file in std::fs::read_dir("src").unwrap().flatten() {
+        let files = ["src", "src/render"].into_iter().flat_map(|d| std::fs::read_dir(d).unwrap().flatten());
+        for file in files.filter(|f| f.path().is_file()) {
             let code = std::fs::read_to_string(file.path()).unwrap();
             for part in code.split(" t(\"").skip(1).chain(code.split("(t(\"").skip(1)).chain(code.split("{t(\"").skip(1)) {
                 let part = part.replace("\\\"", "\u{1}");

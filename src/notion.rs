@@ -389,7 +389,7 @@ fn properties(e: &Entry, n: &[&str; 13]) -> String {
 }
 
 /// Görev adından ders: "Matematik videosu" → "Matematik".
-fn subject(title: &str) -> &'static str {
+pub fn subject(title: &str) -> &'static str {
     const KNOWN: [(&str, &str); 16] = [
         ("matematik", "Matematik"),
         ("geometri", "Geometri"),

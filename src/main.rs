@@ -15,6 +15,7 @@ mod enforce;
 mod guard;
 mod focus;
 mod index;
+mod island;
 mod keeper;
 mod lang;
 mod logic;
@@ -258,6 +259,7 @@ struct App {
     /// Açık raporun günü.
     report_day: Option<i64>,
     calendar_open: bool,
+    island_open: bool,
     notion: notion::Status,
     notion_shared: Arc<Mutex<notion::Status>>,
     notion_tx: Sender<notion::Cmd>,
@@ -344,6 +346,7 @@ impl App {
         let worked_today = if focus { self.focus.worked_today(now, today) } else { 0 };
         let race = if focus { Race::new(&self.focus.history, worked_today, now, today) } else { None };
         let sites = if focus { usage.sites(today) } else { Vec::new() };
+        let island = self.island_open.then(|| island::Island::new(&self.focus.history, self.focus.live(now)));
         let calendar = self.calendar_open.then(|| Calendar::new(&self.focus.history, worked_today, today));
         let unlisted = if self.rules_open { self.unlisted() } else { Vec::new() };
         let shown = self.asks.first().filter(|a| a.1.is_some());
@@ -410,6 +413,7 @@ impl App {
             form: &self.form,
             form_at: self.form_at,
             calendar: calendar.as_ref(),
+            island: island.as_ref(),
             race,
             worked_today,
             top_site: sites.first().filter(|s| s.1 >= 60).map(|s| (s.0.as_str(), s.1)),
@@ -449,7 +453,8 @@ impl App {
     fn update_wave(&mut self) {
         let playing = self.track.as_ref().is_some_and(|t| t.playing);
         let seen = self.mode == Mode::Strip || (self.mode == Mode::Panel && self.tab == Tab::Home);
-        let run = seen && animations_enabled() && (playing || self.energy > 0.01);
+        // Ada açıkken müzik çalmasa da deniz ve bulutlar oynar.
+        let run = (seen || self.island_open) && animations_enabled() && (playing || self.energy > 0.01 || self.island_open);
         if run == self.wave_at.is_some() {
             return;
         }
@@ -723,6 +728,7 @@ impl App {
         self.rules_open = false;
         self.report_day = None;
         self.calendar_open = false;
+        self.island_open = false;
         self.close_form();
     }
 
@@ -1616,6 +1622,11 @@ impl App {
                 }
             }
             Action::NotionLeave => drop(self.notion_tx.send(notion::Cmd::Disconnect)),
+            Action::IslandPage => {
+                self.leave_search();
+                self.island_open = !self.island_open;
+                self.update_wave();
+            }
             Action::CalendarPage => {
                 self.calendar_open = !self.calendar_open;
                 self.scroll = 0;
@@ -2133,6 +2144,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             T_WAVE => {
                 if a.anim.is_none() {
                     a.step_wave();
+                    if a.island_open {
+                        // Yavaş hareketlere saniyede on beş kare yeter.
+                        if a.frames % 2 == 0 {
+                            a.redraw();
+                        }
+                        return;
+                    }
                     let quiet = a.mode == Mode::Panel && a.carry.is_none();
                     a.paint(quiet);
                 }
@@ -2357,6 +2375,7 @@ fn main() -> Result<()> {
             skipping: false,
             report_day: None,
             calendar_open: false,
+            island_open: false,
             notion: Default::default(),
             notion_shared,
             notion_tx,

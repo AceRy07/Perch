@@ -28,7 +28,7 @@ While it is a line it uses no measurable processor time.
 | **Screen time** | Today and the last 7 days, in front and in the background. |
 | **File shelf** | Drop files on the line, drag them out somewhere else. |
 | **Blender** | The line fills up while a render runs, and tells you when it is done. |
-| **Focus** | A study plan with a clock. Closes the apps you block, silences notifications, and with the small browser extension in the `eklenti` folder also closes Instagram and YouTube Shorts. |
+| **Focus** | A study plan with a clock, a daily report, and a small island that grows as you study. Closes the apps you block, silences notifications, and with the small browser extension in the `eklenti` folder also closes Instagram and YouTube Shorts. |
 | **Looks** | Four themes, six colours, and backgrounds that move with the sound. |
 
 ![Backgrounds](docs/looks.png)

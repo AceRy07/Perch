@@ -274,6 +274,12 @@ impl Focus {
         self.studying() && self.current().is_some_and(|i| self.worked(now) < self.plan[i].secs() / 2.0)
     }
 
+    /// Süren dersin adı ve şu ana kadarki süresi.
+    pub fn live(&self, now: f64) -> Option<(&str, u32)> {
+        let i = self.current().filter(|_| self.studying())?;
+        Some((&self.plan[i].title, self.worked(now) as u32))
+    }
+
     /// Süren görevde çalışılan ve planlanan saniye.
     pub fn progress(&self, now: f64) -> (u32, u32) {
         (self.worked(now) as u32, self.current().map_or(0, |i| self.plan[i].minutes * 60))

@@ -6,6 +6,7 @@ use crate::capture::{self, Want};
 use crate::clip::{Clip, Data};
 use crate::cover::{self, Cover};
 use crate::focus::Focus;
+use crate::island::Island;
 use crate::lang::{self, english, percent, t};
 use crate::logic::*;
 use crate::notion::{Fail, Status};
@@ -34,6 +35,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
+
+mod island;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -99,6 +102,7 @@ pub enum Action {
     ReportPage,
     ReportCopy,
     CalendarPage,
+    IslandPage,
     /// Rapordaki dersin sonucunu yaz.
     ReportRow(usize),
     /// Açık formun kutusu.
@@ -263,6 +267,7 @@ pub struct View<'a> {
     pub skipping: bool,
     pub report: Option<&'a Report>,
     pub calendar: Option<&'a Calendar>,
+    pub island: Option<&'a Island>,
     pub race: Option<Race>,
     /// Sonucu yazılan dersin adı.
     pub marking: Option<&'a str>,
@@ -1518,6 +1523,21 @@ impl Renderer {
         }
     }
 
+    fn island(&self, island: &Island, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Canlı ada"), &self.fonts.header, Rect::new(x, y, 200.0, 26.0), look.muted, f);
+        let total = format!("{} {}", t("Toplam"), usage::fmt_secs(island.total));
+        self.text(&total, &self.fonts.small_right, Rect::new(x + w - 290.0, y, 204.0, 26.0), look.muted, f);
+        self.pill(t("Geri"), Action::IslandPage, false, Rect::new(x + w - 70.0, y, 70.0, 26.0), v, hits);
+        self.scene(island, Rect::new(x, y + 34.0, w, 250.0), v);
+        let r = Rect::new(x + 4.0, y + 290.0, w - 8.0, 22.0);
+        self.text(island.weather_text(), &self.fonts.body, r, look.text, f);
+        let low = Rect { y: r.y + 23.0, ..r };
+        self.text(&island.count_text(), &self.fonts.small, low, look.muted, f);
+        self.text(&island.next_text(), &self.fonts.small_right, low, look.muted, f);
+    }
+
     /// Soru dersinden sonra doğru, yanlış, boş ve not.
     fn marking(&self, title: &str, v: &View, hits: &mut Vec<Hit>) {
         let (x, y, w, f) = (190.0, v.shape.y + 14.0, 420.0, v.fade);
@@ -1873,6 +1893,9 @@ impl Renderer {
         if v.notion_open {
             return self.notion(v, hits);
         }
+        if let Some(island) = v.island {
+            return self.island(island, v, hits);
+        }
         if let Some(calendar) = v.calendar {
             return self.calendar(calendar, v, hits);
         }
@@ -1964,7 +1987,9 @@ impl Renderer {
                 hits.push(Hit { area, track: area, action });
             }
         }
-        let field = Rect::new(x, v.shape.y + page_height(v.rows) - 38.0, w, 30.0);
+        let field = Rect::new(x, v.shape.y + page_height(v.rows) - 38.0, w - 78.0, 30.0);
+        let r = Rect { x: x + w - 70.0, w: 70.0, ..field };
+        self.pill(t("Ada"), Action::IslandPage, false, r, v, hits);
         self.field(field, v.draft, t("Görev, dakika, istersen link: Matematik 40"), v.typing, v);
         hits.push(Hit { area: field, track: field, action: Action::TaskField });
 
@@ -2016,6 +2041,7 @@ impl Renderer {
         let done = Rect { w: (rail.w * (1.0 - v.focus.share(v.now))).max(6.0), ..rail };
         self.fill(done, 3.0, self.accent(v, 0.55), f);
         let after = match v.focus.plan.get(i + 1) {
+            _ if v.quitting.is_some() => t("Bırakırsan adanda fırtına çıkar.").to_string(),
             _ if v.skipping => {
                 let (worked, planned) = v.focus.progress(v.now);
                 format!("{} {} / {}", t("Gerçekten bitti mi?"), usage::fmt_secs(worked), usage::fmt_secs(planned))
@@ -2680,6 +2706,10 @@ mod tests {
             ("32-sonuc", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("33-notion", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("34-notion-bagli", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("36-ada", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("37-ada-gece", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("38-ada-firtina", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("39-ada-ilk", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("35-atla", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("30-birakma", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("27-kurallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
@@ -2758,6 +2788,29 @@ mod tests {
         let notion_form = ["ntn_ornek_anahtar_000000000", "https://www.notion.so/Odak-Kayitlari-1234", "", ""].map(String::from);
         let unlinked = Status { fail: Some(Fail::Access), ..Default::default() };
         let linked = Status { connected: true, waiting: 2, fail: Some(Fail::Offline), ..Default::default() };
+        let studied = |hours: &[(&str, u32)], outcome| -> Vec<crate::focus::Record> {
+            let record = |(title, minutes): &(&str, u32)| crate::focus::Record {
+                day: 1,
+                start: 0.0,
+                end: 0.0,
+                worked: minutes * 60,
+                minutes: *minutes,
+                rest: false,
+                outcome,
+                title: title.to_string(),
+            };
+            hours.iter().map(record).collect()
+        };
+        use crate::focus::Outcome;
+        let mixed = |n: usize| {
+            [("Matematik", 40), ("Türkçe", 40), ("Matematik", 25), ("Fizik", 20), ("Türkçe", 20)].repeat(n)
+        };
+        let islands = [
+            Island::new(&studied(&mixed(3), Outcome::Done), Some(("Matematik", 700))),
+            Island::new(&studied(&mixed(18), Outcome::Done), None),
+            Island::new(&studied(&mixed(2), Outcome::Quit), None),
+            Island::new(&studied(&[("Matematik", 8)], Outcome::Done), None),
+        ];
         let mut calendar = Calendar { today: 155_506, ..Default::default() };
         for i in 0..150i64 {
             let n = (i * i * 7 + i * 13) % 11;
@@ -2813,7 +2866,7 @@ mod tests {
                     "9-sure" => Tab::Usage,
                     "20-pano" => Tab::Clips,
                     "21-araclar" => Tab::Tools,
-                    "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" => Tab::Focus,
+                    "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" | "36-ada" | "37-ada-gece" | "38-ada-firtina" | "39-ada-ilk" => Tab::Focus,
                     "10-raf" | "11-raf-bos" => Tab::Shelf,
                     "12-tema" => Tab::Look,
                     _ => Tab::Home,
@@ -2863,6 +2916,13 @@ mod tests {
                 notion_open: name.contains("-notion"),
                 form: if name == "32-sonuc" { &marks_form } else { &notion_form },
                 form_at: 1,
+                island: match name {
+                    "36-ada" => Some(&islands[0]),
+                    "37-ada-gece" => Some(&islands[1]),
+                    "38-ada-firtina" => Some(&islands[2]),
+                    "39-ada-ilk" => Some(&islands[3]),
+                    _ => None,
+                },
                 calendar: (name == "31-takvim").then_some(&calendar),
                 race: Some(Race { average: false, then: 2400, now: 1680 }),
                 worked_today: 1680,
@@ -2876,7 +2936,7 @@ mod tests {
                 },
                 draft: if name == "23-odak-plan" { "Geometri 30 https://www.youtube.com/playlist?list=ornek-liste-adresi-uzun" } else { "" },
                 editing: (name == "23-odak-plan").then_some(3),
-                clock: 19 * 3600,
+                clock: if name == "37-ada-gece" { 22 } else { 13 } * 3600,
                 scrolls: if name == "7-kalabalik" { [0, 0, 5, 0, 0] } else { [0; 5] },
                 blender_on: Some(true),
                 autostart: false,
@@ -2903,6 +2963,7 @@ mod tests {
             let told = v.notice.is_some() || v.ask.is_some();
             assert_eq!(has(Action::Answer(false)), name == "28-soru", "{name}");
             assert_eq!(has(Action::CalendarDay(155_506)), name == "31-takvim", "{name}");
+            assert_eq!(has(Action::IslandPage), v.island.is_some() || ["23-odak-plan", "24-odak", "30-birakma", "35-atla"].contains(&name), "{name}");
             assert_eq!(has(Action::SkipYes), name == "35-atla", "{name}");
             assert_eq!(has(Action::MarksSave), name == "32-sonuc", "{name}");
             assert_eq!(has(Action::NotionConnect), name == "33-notion", "{name}");
