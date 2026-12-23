@@ -30,7 +30,7 @@ While it is a line it uses no measurable processor time.
 | **Mail codes** | A verification code lands in your inbox, the bar shows it, one click copies it. Gmail, iCloud, Yahoo, Yandex and other IMAP mail, with an app password. |
 | **Send to phone** | Scan a QR code and download the files on the shelf over your own Wi-Fi, or send files back. Nothing leaves your network. |
 | **Convert** | Video, sound, pictures and GIFs, using [FFmpeg](https://ffmpeg.org) if you have it. |
-| **Blender** | The line fills up while a render runs, and tells you when it is done. |
+| **Blender** | The line fills up while a render runs, and tells you when it is done. Blender running without a window, for example from an AI agent, shows its project, step and time. |
 | **Focus** | A study plan with a clock, a daily report, and a small island that grows as you study. Closes the apps you block, silences notifications, and with the small browser extension in the `eklenti` folder also closes Instagram and YouTube Shorts. |
 | **Looks** | Four themes, six colours, and backgrounds that move with the sound. |
 

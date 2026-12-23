@@ -275,6 +275,56 @@ fn processes(wanted: impl Fn(&str) -> bool) -> Vec<u32> {
     out
 }
 
+/// Bir sürecin komut satırı, çalıştığı klasör ve açıldığı an (1970'ten beri saniye).
+pub struct Launch {
+    pub path: String,
+    pub command: String,
+    pub folder: String,
+    pub started: f64,
+}
+
+/// Başka bir programın belleğinden yalnızca açılış bilgilerini okur.
+pub fn launch_of(pid: u32) -> Option<Launch> {
+    use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    // 64 bit Windows'ta PEB ve açılış parametrelerinin yerleri.
+    const PARAMETERS: usize = 0x20;
+    const FOLDER: usize = 0x38;
+    const COMMAND: usize = 0x70;
+    unsafe {
+        let h = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid).ok()?);
+        let read = |at: usize, to: &mut [u8]| {
+            ReadProcessMemory(h.0, at as *const _, to.as_mut_ptr().cast(), to.len(), None).ok()
+        };
+        let number = |at: usize| {
+            let mut b = [0u8; 8];
+            read(at, &mut b).map(|_| usize::from_le_bytes(b))
+        };
+        let text = |at: usize| {
+            // UNICODE_STRING: ilk iki bayt uzunluk, sekizinciden sonrası adres.
+            let mut b = vec![0u8; (number(at)? & 0xFFFF).min(16 * 1024)];
+            read(number(at + 8)?, &mut b)?;
+            let wide: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            Some(String::from_utf16_lossy(&wide))
+        };
+        let mut basic = [0usize; 6];
+        let size = size_of_val(&basic) as u32;
+        let out = basic.as_mut_ptr().cast();
+        NtQueryInformationProcess(h.0, ProcessBasicInformation, out, size, std::ptr::null_mut()).ok().ok()?;
+        let parameters = number(basic[1] + PARAMETERS)?;
+        let mut t = [FILETIME::default(); 4];
+        let [made, ended, kernel, user] = &mut t;
+        GetProcessTimes(h.0, made, ended, kernel, user).ok()?;
+        let ticks = ((made.dwHighDateTime as u64) << 32) | made.dwLowDateTime as u64;
+        Some(Launch {
+            path: process_path(&h).unwrap_or_default(),
+            command: text(parameters + COMMAND)?,
+            folder: text(parameters + FOLDER)?,
+            started: ticks as f64 / 1e7 - 11_644_473_600.0,
+        })
+    }
+}
+
 fn open_process(pid: u32) -> Option<Handle> {
     unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().map(Handle) }
 }

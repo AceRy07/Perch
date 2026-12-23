@@ -466,6 +466,7 @@ impl App {
             tones: self.tones,
             levels: &self.levels,
             render: self.render.job.as_ref(),
+            work: self.render.work.as_ref(),
             now: blender::now(),
             notice: self.notice.as_ref().filter(|n| n.1.is_some()).map(|n| n.0.as_str()),
         };
@@ -1026,7 +1027,7 @@ impl App {
         let order = Order {
             quiet: working || self.quiet_mode,
             rules: working.then(|| self.rules.clone()),
-            rendering: self.render.job.is_some(),
+            rendering: self.render.job.is_some() || self.render.work.as_ref().is_some_and(|w| w.ended.is_none()),
         };
         if !working {
             self.asks.retain(|a| matches!(a.0, Ask::Marks { .. } | Ask::Code { .. }));

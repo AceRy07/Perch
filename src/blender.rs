@@ -89,8 +89,114 @@ pub fn now() -> f64 {
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Status {
     pub job: Option<Job>,
+    /// Pencere açmadan çalıştırılan Blender; örneğin bir yapay zekâ ajanının.
+    pub work: Option<Work>,
     /// Bir kez gösterilecek haber.
     pub notice: Option<String>,
+}
+
+/// Arka planda çalışan Blender işi. Ne kadar kaldığını bilmenin yolu yoktur.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Work {
+    /// Simgesi için programın yolu.
+    pub path: String,
+    /// Çalıştığı klasör.
+    pub project: String,
+    /// Çalıştırdığı betik veya sahne.
+    pub step: String,
+    pub started: f64,
+    /// Bittiyse ne zaman; ardından yenisi gelebilir.
+    pub ended: Option<f64>,
+}
+
+impl Work {
+    fn parse(l: &system::Launch) -> Option<Self> {
+        let args = split_args(&l.command);
+        let flag = |names: [&str; 2]| args.iter().position(|a| names.contains(&a.as_str()));
+        flag(["-b", "--background"])?;
+        let name = |p: &str| p.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("").to_string();
+        let scene = args.iter().skip(1).find(|a| a.to_lowercase().ends_with(".blend"));
+        let script = flag(["-P", "--python"]).and_then(|i| args.get(i + 1));
+        let step = script.or(scene).map(|p| name(p)).unwrap_or_default();
+        // Ajanların geçici klasörünün ve sürücünün adı bir şey anlatmaz.
+        let folder = name(&l.folder);
+        let plain = folder.ends_with(':') || ["scratchpad", "temp", "tmp", "program"].contains(&folder.to_lowercase().as_str());
+        let project = if plain { String::new() } else { folder };
+        Some(Self { path: l.path.clone(), project, step, started: l.started, ended: None })
+    }
+
+    fn name(&self) -> String {
+        let parts: Vec<&str> = [&self.project, &self.step].into_iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() { "Blender".into() } else { parts.join(" · ") }
+    }
+
+    pub fn text(&self, now: f64) -> String {
+        match self.ended {
+            None => format!("{} · {}", self.name(), fmt_secs((now - self.started).max(0.0) as u32)),
+            Some(at) => {
+                let who = if self.project.is_empty() { "Blender" } else { &self.project };
+                format!("{who} · {} {} {}", t("son iş"), fmt_secs((now - at).max(0.0) as u32), t("önce"))
+            }
+        }
+    }
+
+    pub fn clock(&self, now: f64) -> String {
+        let s = (now - self.started).max(0.0) as u32;
+        if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{} {}", s / 3600, t("sa")) }
+    }
+}
+
+/// Tırnaklı parçaları bölmeden komut satırını ayırır.
+fn split_args(line: &str) -> Vec<String> {
+    let (mut out, mut word, mut quoted) = (Vec::new(), String::new(), false);
+    for c in line.chars().chain([' ']) {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    out
+}
+
+/// Art arda gelen kısa işleri tek çalışma sayar.
+#[derive(Default)]
+struct Watcher {
+    /// Görülen süreçler; pencereli açılanlar boş tutulur, bir daha bakılmaz.
+    seen: HashMap<u32, Option<Work>>,
+    now: Option<Work>,
+    since: f64,
+}
+
+impl Watcher {
+    /// Bu kadar yeni iş gelmezse ajan bitirmiş ya da soru sormuştur.
+    const QUIET: f64 = 300.0;
+
+    fn step(&mut self, pids: &[u32], look: impl Fn(u32) -> Option<Work>, now: f64) -> Option<String> {
+        self.seen.retain(|p, _| pids.contains(p));
+        for p in pids {
+            self.seen.entry(*p).or_insert_with(|| look(*p));
+        }
+        if let Some(w) = self.seen.values().flatten().max_by(|a, b| a.started.total_cmp(&b.started)) {
+            if self.now.is_none() {
+                self.since = w.started;
+            }
+            self.now = Some(w.clone());
+            return None;
+        }
+        let w = self.now.as_mut()?;
+        let ended = *w.ended.get_or_insert(now);
+        if now - ended < Self::QUIET {
+            return None;
+        }
+        let long = ended - self.since >= WORTH;
+        let name = self.now.take()?.name();
+        long.then(|| format!("{}: {name}", t("Blender 5 dakikadır boşta")))
+    }
 }
 
 #[derive(Default)]
@@ -125,6 +231,7 @@ impl Tracker {
         Status {
             job: self.running.values().min_by(|a, b| a.started.total_cmp(&b.started)).cloned(),
             notice: if ready { self.ended.take().map(|e| e.0) } else { None },
+            work: None,
         }
     }
 }
@@ -185,15 +292,26 @@ pub fn start(publish: impl Fn(Status) + Send + 'static) {
         let folder = crate::settings::data_file(FOLDER);
         let _ = std::fs::create_dir_all(&folder);
         refresh_script();
-        let (mut tracker, mut last) = (Tracker::default(), Status::default());
+        let (mut tracker, mut watcher, mut last) = (Tracker::default(), Watcher::default(), Status::default());
         loop {
             let files = read(&folder);
-            let status = tracker.step(files, now());
+            let mut status = tracker.step(files, now());
+            // Takip kapalıysa süreçlere de bakılmaz.
+            if installed() {
+                // Kendi render haberini veren Blender burada ikinci kez sayılmaz.
+                let mut pids = system::pids_named("blender.exe");
+                pids.retain(|p| !tracker.running.contains_key(p));
+                let quiet = watcher.step(&pids, |p| system::launch_of(p).and_then(|l| Work::parse(&l)), now());
+                status.notice = status.notice.or(quiet);
+                status.work = watcher.now.clone();
+            } else {
+                watcher = Watcher::default();
+            }
             if status != last {
                 publish(status.clone());
                 last = status;
             }
-            let busy = last.job.is_some() || tracker.ended.is_some();
+            let busy = last.job.is_some() || last.work.is_some() || tracker.ended.is_some();
             std::thread::sleep(Duration::from_secs(if busy { 1 } else { 3 }));
         }
     });
@@ -250,6 +368,51 @@ mod tests {
         let said = t.step(vec![], 106.0).notice.unwrap();
         assert!(said.starts_with("Render bitti: sahne=1.blend"), "{said}");
         assert_eq!(t.step(vec![], 120.0).notice, None);
+    }
+
+    fn launch(command: &str, folder: &str) -> system::Launch {
+        system::Launch { path: String::new(), command: command.into(), folder: folder.into(), started: 100.0 }
+    }
+
+    #[test]
+    fn background_work_is_named_and_followed() {
+        let line = r#""D:\Blender 5\blender.exe" -b --factory-startup --python-exit-code 1 -P build.py"#;
+        let w = Work::parse(&launch(line, r"C:\a\scratchpad\gemi\")).unwrap();
+        assert_eq!(w.text(112.0), "gemi · build.py · 12 sn");
+        assert_eq!(w.clock(175.0), "1:15");
+        let scene = Work::parse(&launch(r#"blender -b "D:\my work\ev.blend" -f 1"#, r"D:\")).unwrap();
+        assert_eq!(scene.text(101.0), "ev.blend · 1 sn");
+        assert!(Work::parse(&launch(r"blender D:\ev.blend", r"D:\x")).is_none(), "pencereli Blender iş sayılmaz");
+
+        let mut t = Watcher::default();
+        assert_eq!(t.step(&[1], |_| Some(w.clone()), 112.0), None);
+        t.step(&[], |_| None, 130.0);
+        assert_eq!(t.now.as_ref().unwrap().text(250.0), "gemi · son iş 2 dk önce");
+        let next = Work { step: "clay.py".into(), started: 260.0, ..w.clone() };
+        t.step(&[2], |_| Some(next.clone()), 262.0);
+        assert_eq!(t.now.as_ref().unwrap().step, "clay.py");
+        t.step(&[], |_| None, 270.0);
+        assert_eq!(t.step(&[], |_| None, 569.0), None);
+        assert_eq!(t.step(&[], |_| None, 570.0).unwrap(), "Blender 5 dakikadır boşta: gemi · clay.py");
+        assert!(t.now.is_none() && t.step(&[], |_| None, 900.0).is_none());
+        // Tek kısa iş için haber verilmez.
+        t.step(&[3], |_| Some(Work { started: 1000.0, ..w.clone() }), 1001.0);
+        t.step(&[], |_| None, 1005.0);
+        assert_eq!(t.step(&[], |_| None, 1400.0), None);
+    }
+
+    #[test]
+    fn reads_how_a_process_was_started() {
+        let dir = std::env::temp_dir();
+        let mut c = std::process::Command::new("ping").args(["-n", "5", "127.0.0.1"]).current_dir(&dir).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let l = system::launch_of(c.id());
+        let _ = c.kill();
+        let _ = c.wait();
+        let l = l.unwrap();
+        assert!(l.command.contains("-n 5 127.0.0.1"), "{}", l.command);
+        assert_eq!(l.folder.trim_end_matches('\\').to_lowercase(), dir.to_string_lossy().trim_end_matches('\\').to_lowercase());
+        assert!((now() - l.started).abs() < 5.0, "{}", l.started);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Çizim. Direct2D'nin yazılım modu kullanılır: ekran kartı sürücüsünü belleğe
 //! yüklemez, bu boyuttaki bir bar için yeterince hızlıdır.
 
-use crate::blender::Job;
+use crate::blender::{Job, Work};
 use crate::capture::{self, Want};
 use crate::clip::{Clip, Data};
 use crate::convert::{self, Recipe};
@@ -339,6 +339,8 @@ pub struct View<'a> {
     /// Son ses yükseklikleri, yenisi başta.
     pub levels: &'a [f32; LEVELS],
     pub render: Option<&'a Job>,
+    /// Arka planda çalışan Blender.
+    pub work: Option<&'a Work>,
     pub now: f64,
     /// Şeritte kısa süre gösterilen haber.
     pub notice: Option<&'a str>,
@@ -885,6 +887,10 @@ impl Renderer {
             let done = percent((job.done() * 100.0).floor());
             let r = Rect::new(x + 378.0, y, 34.0, 40.0);
             self.text(&done, &self.fonts.small_right, r, self.accent(v, 0.55), f);
+        } else if let (None, Some(work)) = (low, v.work.filter(|w| w.ended.is_none())) {
+            self.blender_icon(v, x + 362.0, y + 12.0);
+            let r = Rect::new(x + 376.0, y, 36.0, 40.0);
+            self.text(&work.clock(v.now), &self.fonts.small_right, r, self.accent(v, 0.55), f);
         } else if low.is_none() {
             self.text(&fmt_time(v.pos), &self.fonts.small_right, Rect::new(x + 364.0, y, 48.0, 40.0), self.look.get().muted, f);
         }
@@ -1138,9 +1144,10 @@ impl Renderer {
             self.text(t("Pil bildiren cihaz yok"), &self.fonts.small, Rect::new(x, y + 3.0, 300.0, 24.0), self.look.get().muted, f);
         }
         // Yer daralınca adlar gizlenir, simge ve yüzde kalır.
-        let tight = v.batteries.len() > 2 || (v.render.is_some() && v.batteries.len() > 1);
+        let busy = v.render.is_some() || v.work.is_some();
+        let tight = v.batteries.len() > 2 || (busy && v.batteries.len() > 1);
         let step = if tight { 112.0 } else { 250.0 };
-        let shown = v.batteries.len().min(if v.render.is_some() { 2 } else { 4 });
+        let shown = v.batteries.len().min(if busy { 2 } else { 4 });
         for (i, b) in v.batteries.iter().take(shown).enumerate() {
             let left = x + i as f32 * step;
             let low = low_battery(std::slice::from_ref(b)).is_some();
@@ -1167,11 +1174,19 @@ impl Renderer {
             self.fill(Rect { w: (rail.w * job.done()).max(6.0), ..rail }, 3.0, self.accent(v, 0.55), f);
             let text = Rect::new(left + 94.0, y + 3.0, 516.0 - left - 94.0, 24.0);
             self.text(&job.text(v.now), &self.fonts.small, text, self.look.get().muted, f);
+        } else if let Some(work) = v.work {
+            let left = x + if shown == 0 { 170.0 } else { shown as f32 * step };
+            self.blender_icon(v, left, y + 7.0);
+            let c = if work.ended.is_none() { self.accent(v, 0.55) } else { self.look.get().muted };
+            let text = Rect::new(left + 24.0, y + 3.0, 516.0 - left - 24.0, 24.0);
+            self.text(&work.text(v.now), &self.fonts.small, text, c, f);
         }
     }
 
     fn blender_icon(&self, v: &View, x: f32, y: f32) {
-        let path = v.system.apps.iter().find(|a| a.name.eq_ignore_ascii_case("blender")).map_or("\\", |a| &a.path);
+        let app = v.system.apps.iter().find(|a| a.name.eq_ignore_ascii_case("blender")).map(|a| a.path.as_str());
+        // Arka plandaki iş bitince uygulama listeden düşer, simgesi kalsın.
+        let path = v.work.map(|w| w.path.as_str()).filter(|p| !p.is_empty()).or(app).unwrap_or("\\");
         self.icon(path, x, y, v.fade);
     }
 
@@ -2985,6 +3000,8 @@ mod tests {
             ("14-duvar", Mode::Panel, Some(&track), &full, Theme::Orange, loud, None),
             ("15-tasima", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("17-render", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("45-ajan", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("46-serit-ajan", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
             ("18-serit-render", Mode::Strip, Some(&track), &full, Theme::Orange, loud, None),
             ("19-haber", Mode::Strip, Some(&track), &full, Theme::Green, calm, None),
             ("22-cizgi-sure", Mode::Line, Some(&track), &full, Theme::Green, calm, None),
@@ -3043,6 +3060,7 @@ mod tests {
             part: 0.4,
             started: 1000.0,
         };
+        let agent = Work { path: r"C:\Windows\explorer.exe".into(), project: "gemi".into(), step: "build.py".into(), started: 1628.0, ended: None };
         let results = Results { total: 1510, files: Some(2_613_051), millis: 31.0, ready: true, ..Default::default() };
         let mut history = crate::clip::Clips::default();
         let px: Vec<u8> = (0..64 * 36).flat_map(|i| [(i % 64) as u8 * 3, 90, (i / 64) as u8 * 6, 255]).collect();
@@ -3268,6 +3286,7 @@ mod tests {
                 },
                 tones: [[0.62, 0.26, 0.12], [0.35, 0.12, 0.30]],
                 levels: &levels,
+                work: ["45-ajan", "46-serit-ajan"].contains(&name).then_some(&agent),
                 render: ["1-cizgi", "17-render", "18-serit-render"].contains(&name).then_some(&job),
                 now: 1700.0,
                 notice: (name == "19-haber").then_some("Render bitti: sahne.blend · 12 dk"),
