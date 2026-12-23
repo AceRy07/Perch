@@ -9,6 +9,7 @@ use crate::focus::Focus;
 use crate::lang::{self, english, percent, t};
 use crate::logic::*;
 use crate::plan::{Timer, Todo};
+use crate::rules::{Rules, Verdict, exe_of};
 use crate::search::{Item, Kind, Results};
 use crate::shelf;
 use crate::system::{AppRow, Snapshot, Win};
@@ -85,6 +86,15 @@ pub enum Action {
     /// O görevin linkini açar.
     TaskLink(usize),
     TaskField,
+    /// Yalnızca bildirimleri susturan mod.
+    QuietMode,
+    RulesPage,
+    /// Listedeki programı öbür tarafa geçir / listeden çıkar.
+    RuleSwap(Verdict, usize),
+    RuleRemove(Verdict, usize),
+    /// Açık programı listeye al.
+    RuleAdd(Verdict, usize),
+    Answer(bool),
     TaskEdit(usize),
     TaskUp(usize),
     TaskDown(usize),
@@ -210,6 +220,15 @@ pub struct View<'a> {
     pub typed: &'a str,
     pub typing: bool,
     pub focus: &'a Focus,
+    pub rules: &'a Rules,
+    pub rules_open: bool,
+    /// Listelerde olmayan açık programların yolları.
+    pub unlisted: &'a [String],
+    pub quiet_mode: bool,
+    /// Odak sırasında kapatılan son program ve kaç kez kapatıldığı.
+    pub blocked: Option<&'a str>,
+    /// Şeritte cevap bekleyen soru ve iki düğmesi.
+    pub ask: Option<(&'a str, &'a str, &'a str)>,
     /// Ders planının yazma kutusu ve düzenlenen görev.
     pub draft: &'a str,
     pub editing: Option<usize>,
@@ -244,6 +263,8 @@ const NEXT: &str = "\u{E893}";
 /// Buzlu zemin için küçültülmüş görüntünün boyutu.
 const FROST: (i32, i32) = (100, 65);
 
+const SWAP: &str = "\u{E8AB}";
+const BAN: &str = "\u{F140}";
 const FLAG: &str = "\u{E7C1}";
 const CUP: &str = "\u{EC32}";
 const BOOK: &str = "\u{E82D}";
@@ -725,6 +746,14 @@ impl Renderer {
         let x = Mode::Strip.shape(0).left();
         let y = v.shape.y;
         let f = v.fade;
+        if let Some((text, yes, no)) = v.ask {
+            let look = self.look.get();
+            self.text(FLAG, &self.fonts.icon, Rect::new(x + 10.0, y, 28.0, 40.0), self.accent(v, 0.55), f);
+            self.fitted(text, &self.fonts.fit_strip, Rect::new(x + 46.0, y + 2.0, 280.0, 36.0), look.text, f);
+            self.pill(yes, Action::Answer(true), true, Rect::new(x + 334.0, y + 6.0, 88.0, 28.0), v, hits);
+            self.pill(no, Action::Answer(false), false, Rect::new(x + 428.0, y + 6.0, 80.0, 28.0), v, hits);
+            return;
+        }
         if let Some(text) = v.notice {
             self.text(BELL, &self.fonts.icon, Rect::new(x + 10.0, y, 28.0, 40.0), self.accent(v, 0.55), f);
             self.fitted(text, &self.fonts.fit_strip, Rect::new(x + 48.0, y + 2.0, 456.0, 36.0), self.look.get().text, f);
@@ -1437,7 +1466,66 @@ impl Renderer {
         }
     }
 
+    /// İzinli ve yasaklı programlar; yanında listede olmayan açık programlar.
+    fn rules(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (y, f) = (v.shape.y + 14.0, v.fade);
+        let look = self.look.get();
+        let rows = task_rows(v.rows);
+        let icon_of = |path: &str| {
+            let app = v.system.apps.iter().find(|a| exe_of(&a.path) == exe_of(path));
+            app.map_or_else(|| path.to_string(), |a| a.path.clone())
+        };
+        for (n, verdict) in [Verdict::Allow, Verdict::Block].into_iter().enumerate() {
+            let (x, w) = (30.0 + n as f32 * 250.0, 236.0);
+            let name = if verdict == Verdict::Allow { t("İzinli") } else { t("Yasaklı") };
+            self.text(name, &self.fonts.header, Rect::new(x, y, w, 26.0), look.muted, f);
+            let list = v.rules.with(verdict);
+            let from = v.scroll.min(last_scroll(list.len(), rows));
+            self.bar(list.len(), rows, from, x + w + 4.0, y + 32.0, TASK_H, v);
+            for (i, rule) in list.iter().enumerate().skip(from).take(rows) {
+                let row = Rect::new(x, y + 32.0 + (i - from) as f32 * TASK_H, w, TASK_H - 2.0);
+                let (swap, remove) = (Action::RuleSwap(verdict, i), Action::RuleRemove(verdict, i));
+                self.fill(row, 8.0, look.faint, f);
+                let path = if rule.path.is_empty() { &rule.exe } else { &rule.path };
+                self.icon(&icon_of(path), x + 8.0, row.y + 6.0, f);
+                self.text(&app_name(&rule.exe), &self.fonts.body, Rect::new(x + 32.0, row.y, w - 88.0, row.h), look.text, f);
+                for (k, (glyph, action)) in [(SWAP, swap), (CROSS, remove)].into_iter().enumerate() {
+                    let area = Rect::new(x + w - 54.0 + k as f32 * 26.0, row.y + 2.0, 24.0, 24.0);
+                    let on = v.hover == Some(action);
+                    let c = if on { self.accent(v, 0.55) } else { look.muted };
+                    self.text(glyph, &self.fonts.icon_small, area, c, f);
+                    hits.push(Hit { area, track: area, action });
+                }
+            }
+        }
+        let (x, w) = (530.0, 240.0);
+        self.fill(Rect::new(x - 12.0, y, 1.0, page_height(v.rows) - 24.0), 0.0, look.faint, f);
+        self.text(t("Açık programlar"), &self.fonts.header, Rect::new(x, y, w - 80.0, 26.0), look.muted, f);
+        self.pill(t("Geri"), Action::RulesPage, false, Rect::new(x + w - 70.0, y, 70.0, 26.0), v, hits);
+        if v.unlisted.is_empty() {
+            let r = Rect::new(x, y + 32.0, w, TASK_H);
+            self.text(t("Hepsi listede."), &self.fonts.small, r, look.muted, f);
+        }
+        for (i, path) in v.unlisted.iter().take(rows).enumerate() {
+            let row = Rect::new(x, y + 32.0 + i as f32 * TASK_H, w, TASK_H - 2.0);
+            self.icon(path, x + 4.0, row.y + 6.0, f);
+            self.text(&app_name(path), &self.fonts.body, Rect::new(x + 28.0, row.y, w - 88.0, row.h), look.text, f);
+            for (k, (glyph, verdict)) in [(CHECK, Verdict::Allow), (BAN, Verdict::Block)].into_iter().enumerate() {
+                let action = Action::RuleAdd(verdict, i);
+                let area = Rect::new(x + w - 54.0 + k as f32 * 28.0, row.y + 1.0, 26.0, 26.0);
+                let on = v.hover == Some(action);
+                self.fill(area, 8.0, if on { look.rail } else { look.faint }, f);
+                let c = if on && k == 1 { DANGER } else { look.text };
+                self.text(glyph, &self.fonts.icon_small, area, c, f);
+                hits.push(Hit { area, track: area, action });
+            }
+        }
+    }
+
     fn focus(&self, v: &View, hits: &mut Vec<Hit>) {
+        if v.rules_open {
+            return self.rules(v, hits);
+        }
         let (y, f) = (v.shape.y + 14.0, v.fade);
         let look = self.look.get();
         let tall = page_height(v.rows) - 24.0;
@@ -1533,7 +1621,7 @@ impl Renderer {
         let Some(i) = current else {
             let (work, rest) = v.focus.totals();
             let total = usage::fmt_secs((work + rest) * 60);
-            self.text(&total, &self.fonts.total, Rect::new(x, y + 84.0, w, 44.0), look.text, f);
+            self.text(&total, &self.fonts.total, Rect::new(x, y + 36.0, w, 44.0), look.text, f);
             let parts = format!(
                 "{} {} · {} {}",
                 usage::fmt_secs(work * 60),
@@ -1542,9 +1630,22 @@ impl Renderer {
                 t("mola")
             );
             if work + rest > 0 {
-                self.text(&parts, &self.fonts.center, Rect::new(x, y + 130.0, w, 22.0), look.muted, f);
-                self.pill(t("Odağı başlat"), Action::FocusStart, true, Rect { y: y + 176.0, ..wide }, v, hits);
+                self.text(&parts, &self.fonts.center, Rect::new(x, y + 84.0, w, 22.0), look.muted, f);
+                let name = lang::start_mode(&v.rules.name);
+                self.pill(&name, Action::FocusStart, true, Rect { y: y + 122.0, ..wide }, v, hits);
+                let hint = t("Yasaklılar kapanır, bildirimler susar");
+                self.text(hint, &self.fonts.center, Rect::new(x, y + 158.0, w, 20.0), look.muted, f);
             }
+            let (label, on) = match v.quiet_mode {
+                true => (t("Odak modunu kapat"), true),
+                false => (t("Yalnızca odak modu"), false),
+            };
+            self.pill(label, Action::QuietMode, on, Rect { y: y + 196.0, ..wide }, v, hits);
+            if on {
+                let r = Rect::new(x, y + 232.0, w, 20.0);
+                self.text(t("Bildirimler susuyor"), &self.fonts.center, r, self.accent(v, 0.55), f);
+            }
+            self.pill(t("İzinli ve yasaklı"), Action::RulesPage, false, Rect { y: y + 290.0, ..wide }, v, hits);
             return;
         };
         let task = &v.focus.plan[i];
@@ -1561,10 +1662,20 @@ impl Renderer {
             None => t("Son görev").to_string(),
         };
         self.text(&after, &self.fonts.center, Rect::new(x + 6.0, y + 142.0, w - 12.0, 22.0), look.muted, f);
-        self.pill(t("Bitti, sıradaki"), Action::FocusNext, true, Rect { y: y + 184.0, ..wide }, v, hits);
-        self.pill(t("Odağı bitir"), Action::FocusEnd, false, Rect { y: y + 226.0, ..wide }, v, hits);
-        if !task.link.is_empty() {
-            self.pill(t("Linki aç"), Action::TaskLink(i), false, Rect { y: y + 268.0, ..wide }, v, hits);
+        self.pill(t("Bitti, sıradaki"), Action::FocusNext, true, Rect { y: y + 176.0, ..wide }, v, hits);
+        self.pill(t("Odağı bitir"), Action::FocusEnd, false, Rect { y: y + 216.0, ..wide }, v, hits);
+        let half = (wide.w - 8.0) / 2.0;
+        let low = Rect { y: y + 256.0, h: 30.0, ..wide };
+        if task.link.is_empty() {
+            self.pill(t("İzinli ve yasaklı"), Action::RulesPage, false, low, v, hits);
+        } else {
+            self.pill(t("Linki aç"), Action::TaskLink(i), false, Rect { w: half, ..low }, v, hits);
+            let r = Rect { x: low.x + half + 8.0, w: half, ..low };
+            self.pill(t("İzinli ve yasaklı"), Action::RulesPage, false, r, v, hits);
+        }
+        let news = if task.rest { Some(t("Mola: her şey serbest")) } else { v.blocked };
+        if let Some(text) = news {
+            self.text(text, &self.fonts.center, Rect::new(x, y + 298.0, w, 22.0), look.muted, f);
         }
     }
 
@@ -2167,6 +2278,8 @@ mod tests {
             ("22-cizgi-sure", Mode::Line, Some(&track), &full, Theme::Green, calm, None),
             ("23-odak-plan", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("24-odak", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("27-kurallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("28-soru", Mode::Strip, Some(&track), &full, Theme::Purple, calm, None),
             ("25-cizgi-odak", Mode::Line, Some(&track), &full, Theme::Purple, calm, None),
             ("26-serit-odak", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
             ("20-pano", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
@@ -2221,6 +2334,13 @@ mod tests {
         };
         let (no_plan, planned) = (Focus::default(), Focus::sample(&lessons, None));
         let studying = Focus::sample(&lessons, Some((2, 1700.0, 1634.0)));
+        let mut rules = Rules { name: if english() { "Study" } else { "Ders" }.into(), ..Default::default() };
+        for (exe, verdict) in [("brave.exe", Verdict::Allow), ("explorer.exe", Verdict::Allow), ("notepad.exe", Verdict::Block)] {
+            let path = [r"C:\\Windows\\", exe].concat();
+            rules.list.push(crate::rules::Rule { exe: exe.into(), path, verdict, force: false });
+        }
+        let unlisted = [r"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe".to_string()];
+        let question = format!("Edge {}", t("listende yok, izin verilsin mi?"));
         let mut log = Log::default();
         for i in 0..7 {
             log.add(155_500 + i, r"C:\Program Files\Blender\blender.exe", 2000 + 1500 * i as u32);
@@ -2258,7 +2378,7 @@ mod tests {
                     "9-sure" => Tab::Usage,
                     "20-pano" => Tab::Clips,
                     "21-araclar" => Tab::Tools,
-                    "23-odak-plan" | "24-odak" => Tab::Focus,
+                    "23-odak-plan" | "24-odak" | "27-kurallar" => Tab::Focus,
                     "10-raf" | "11-raf-bos" => Tab::Shelf,
                     "12-tema" => Tab::Look,
                     _ => Tab::Home,
@@ -2296,8 +2416,14 @@ mod tests {
                 todos: &todos.0,
                 typed: "",
                 typing: name == "21-araclar",
+                rules: &rules,
+                rules_open: name == "27-kurallar",
+                unlisted: &unlisted,
+                quiet_mode: name == "23-odak-plan",
+                blocked: Some("Discord · 2"),
+                ask: (name == "28-soru").then(|| (question.as_str(), t("İzin ver"), t("Yasakla"))),
                 focus: match name {
-                    "24-odak" | "25-cizgi-odak" | "26-serit-odak" => &studying,
+                    "24-odak" | "27-kurallar" | "25-cizgi-odak" | "26-serit-odak" => &studying,
                     "23-odak-plan" => &planned,
                     _ => &no_plan,
                 },
@@ -2326,7 +2452,9 @@ mod tests {
                 assert!(h.area.y >= s.y && h.area.y + h.area.h <= s.y + s.h, "{name} {:?}", h.action);
             }
             let has = |a: Action| hits.iter().any(|h| h.action == a);
-            let told = v.notice.is_some();
+            let told = v.notice.is_some() || v.ask.is_some();
+            assert_eq!(has(Action::Answer(false)), name == "28-soru", "{name}");
+            assert_eq!(has(Action::RuleAdd(Verdict::Block, 0)), name == "27-kurallar", "{name}");
             assert_eq!(has(Action::Toggle), track.is_some() && mode != Mode::Line && home && !told, "{name}");
             let song = Action::SongVolume(key_of("Brave"));
             assert_eq!(has(song), track.is_some() && mode == Mode::Panel && home, "{name}");

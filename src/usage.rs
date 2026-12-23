@@ -188,6 +188,11 @@ fn someone_here() -> bool {
 }
 
 fn front_app() -> Option<String> {
+    front_window().map(|w| w.1)
+}
+
+/// Öndeki pencerenin başlığı ve programı.
+pub fn front_window() -> Option<(String, String)> {
     unsafe {
         let mut h = GetForegroundWindow();
         let class = |h: HWND| {
@@ -195,6 +200,9 @@ fn front_app() -> Option<String> {
             let n = GetClassNameW(h, &mut buf).max(0) as usize;
             String::from_utf16_lossy(&buf[..n])
         };
+        let mut text = [0u16; 512];
+        let n = GetWindowTextW(h, &mut text).max(0) as usize;
+        let title = String::from_utf16_lossy(&text[..n]);
         let name = class(h);
         if h.is_invalid() || ["Progman", "WorkerW", "Shell_TrayWnd", "PCBar"].contains(&name.as_str()) {
             return None;
@@ -206,7 +214,7 @@ fn front_app() -> Option<String> {
         let path = system::window_path(h)?;
         let lower = path.to_ascii_lowercase();
         let shell = lower.contains("\\systemapps\\") || lower.ends_with("\\lockapp.exe") || lower.ends_with("\\logonui.exe");
-        (!shell).then_some(path)
+        (!shell).then_some((title, path))
     }
 }
 

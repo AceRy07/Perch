@@ -9,6 +9,7 @@ mod clip;
 mod cover;
 mod desks;
 mod devices;
+mod enforce;
 #[cfg(feature = "nobetci")]
 mod guard;
 mod focus;
@@ -18,7 +19,9 @@ mod lang;
 mod logic;
 mod media;
 mod plan;
+mod quiet;
 mod render;
+mod rules;
 mod search;
 mod settings;
 mod shelf;
@@ -35,7 +38,9 @@ use search::{Item, Kind, Results};
 use shelf::Shelf;
 use capture::{Got, Want};
 use clip::{Clips, Data, Raw};
+use enforce::Order;
 use focus::Focus;
+use rules::{Rules, Verdict};
 use plan::{Timer, Todos};
 use std::cell::RefCell;
 use std::sync::mpsc::Sender;
@@ -73,6 +78,9 @@ const WM_DRAGOUT: u32 = WM_APP + 6;
 const WM_RENDER: u32 = WM_APP + 7;
 const WM_CLIP: u32 = WM_APP + 8;
 const WM_CAPTURE: u32 = WM_APP + 9;
+const WM_FOCUS: u32 = WM_APP + 10;
+/// Cevaplanmayan soru şeritte bu kadar kalır, sonra yeniden sorulur.
+const ASK_FOR: Duration = Duration::from_secs(25);
 
 const T_DWELL: usize = 1;
 const T_POINTER: usize = 2;
@@ -100,8 +108,32 @@ const CONFIRM_FOR: Duration = Duration::from_secs(4);
 const LAUNCH_FOR: Duration = Duration::from_secs(40);
 /// Render haberi şeritte bu kadar kalır.
 const NOTICE_FOR: Duration = Duration::from_secs(8);
+/// Odak modu açıkken durur; bar yeniden açılınca sürsün diye.
+const QUIET_FILE: &str = "odak-sessiz.txt";
 const MENU_QUIT: usize = 1;
 const MENU_AUTOSTART: usize = 2;
+
+/// Odak sırasında kullanıcıya sorulan şey.
+enum Ask {
+    Unknown { path: String, name: String },
+    Stuck { exe: String, name: String },
+}
+
+impl Ask {
+    fn text(&self) -> String {
+        match self {
+            Ask::Unknown { name, .. } => format!("{name} {}", lang::t("listende yok, izin verilsin mi?")),
+            Ask::Stuck { name, .. } => format!("{name} {}", lang::t("kapanmıyor. Zorla kapatılsın mı?")),
+        }
+    }
+
+    fn buttons(&self) -> (&'static str, &'static str) {
+        match self {
+            Ask::Unknown { .. } => (lang::t("İzin ver"), lang::t("Yasakla")),
+            Ask::Stuck { .. } => (lang::t("Zorla kapat"), lang::t("Bırak")),
+        }
+    }
+}
 
 /// Başka iş parçacığında hazırlanıp pencereye gelen sonuç.
 enum Arrived {
@@ -195,6 +227,16 @@ struct App {
     focus: Focus,
     draft: String,
     editing: Option<usize>,
+    rules: Rules,
+    rules_open: bool,
+    quiet_mode: bool,
+    order: Order,
+    order_tx: Sender<Order>,
+    enforced: Arc<Mutex<Vec<enforce::Event>>>,
+    /// Bekleyen sorular; ilki şeritte, göründüğü an yanında.
+    asks: Vec<(Ask, Option<Instant>)>,
+    /// Son kapatılan program ve bu oturumda kaç kez kapatıldığı.
+    blocked: Vec<(String, u32)>,
     effect: Effect,
     tones: [[f32; 3]; 2],
     tones_to: [[f32; 3]; 2],
@@ -256,6 +298,10 @@ impl App {
         };
         let pos = self.seek_preview.or(self.track.as_ref().map(|t| t.position_at(now()))).unwrap_or(0.0);
         let usage = self.usage.lock().unwrap();
+        let unlisted = if self.rules_open { self.unlisted() } else { Vec::new() };
+        let shown = self.asks.first().filter(|a| a.1.is_some());
+        let ask = shown.map(|a| (a.0.text(), a.0.buttons()));
+        let blocked = self.blocked.first().map(|(name, n)| format!("{name} {} · {n}", lang::t("kapatıldı")));
         let clips = if self.tab == Tab::Clips { self.clips.shown() } else { Vec::new() };
         let view = View {
             shape: self.shape,
@@ -303,6 +349,12 @@ impl App {
             focus: &self.focus,
             draft: &self.draft,
             editing: self.editing,
+            rules: &self.rules,
+            rules_open: self.rules_open,
+            unlisted: &unlisted,
+            quiet_mode: self.quiet_mode,
+            blocked: blocked.as_deref(),
+            ask: ask.as_ref().map(|(text, (yes, no))| (text.as_str(), *yes, *no)),
             clock: plan::second_of_day(),
             effect: self.effect,
             tones: self.tones,
@@ -406,6 +458,7 @@ impl App {
         }
         if self.mode == Mode::Panel {
             self.leave_search();
+            self.rules_open = false;
             self.tab = Tab::Home;
         }
         self.carry = None;
@@ -435,6 +488,7 @@ impl App {
             return;
         }
         self.leave_search();
+        self.rules_open = false;
         self.tab = tab;
         self.scroll = 0;
         self.hover = None;
@@ -598,7 +652,105 @@ impl App {
         }
     }
 
+    /// Açık olup hiçbir listede olmayan programlar.
+    fn unlisted(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for w in self.system.desktops.iter().flat_map(|d| &d.windows) {
+            let exe = rules::exe_of(&w.path);
+            let known = self.rules.of(&exe).is_some() || out.iter().any(|p| rules::exe_of(p) == exe);
+            if !known && !rules::protected(&w.path) {
+                out.push(w.path.clone());
+            }
+        }
+        out
+    }
+
+    /// Şu anki duruma göre ne yasak, bildirimler susacak mı.
+    fn sync_order(&mut self) {
+        let working = self.focus.working();
+        let order = Order {
+            quiet: working || self.quiet_mode,
+            rules: working.then(|| self.rules.clone()),
+            rendering: self.render.job.is_some(),
+        };
+        if !working {
+            self.asks.clear();
+        }
+        if order != self.order {
+            self.order = order.clone();
+            let _ = self.order_tx.send(order);
+        }
+    }
+
+    fn on_enforced(&mut self) {
+        let events = std::mem::take(&mut *self.enforced.lock().unwrap());
+        for e in events {
+            // Bitişten hemen önce yola çıkmış haberler geçersizdir.
+            if !self.focus.working() && e != enforce::Event::NotQuiet {
+                continue;
+            }
+            match e {
+                enforce::Event::Closed(name) => {
+                    let n = self.blocked.iter().position(|b| b.0 == name).map_or(0, |i| self.blocked.remove(i).1);
+                    self.tell(format!("{name} {}", lang::t("kapatıldı")));
+                    self.blocked.insert(0, (name, n + 1));
+                }
+                enforce::Event::Stuck { exe, name } => self.asks.push((Ask::Stuck { exe, name }, None)),
+                enforce::Event::Unknown { path, name } => {
+                    let same = |a: &(Ask, _)| matches!(&a.0, Ask::Unknown { path: p, .. } if *p == path);
+                    if !self.asks.iter().any(same) {
+                        self.asks.push((Ask::Unknown { path, name }, None));
+                    }
+                }
+                enforce::Event::Site(site) => self.tell(format!("{site} {}", lang::t("açık. Derse dön!"))),
+                enforce::Event::NotQuiet => self.tell(lang::t("Bildirimler susturulamadı").into()),
+            }
+        }
+        self.show_ask();
+        if self.anim.is_none() {
+            self.redraw();
+        }
+    }
+
+    /// Sıradaki soruyu şeritte açar; tam ekran oyunda bile görünür.
+    fn show_ask(&mut self) {
+        if let Some((_, Some(at))) = self.asks.first()
+            && at.elapsed() > ASK_FOR
+        {
+            self.asks.remove(0);
+        }
+        let Some((_, at @ None)) = self.asks.first_mut() else { return };
+        if self.mode == Mode::Panel {
+            return;
+        }
+        *at = Some(Instant::now());
+        self.check_fullscreen();
+        unsafe {
+            let _ = MessageBeep(MB_ICONASTERISK);
+        }
+        if self.mode == Mode::Line {
+            self.go(Mode::Strip);
+        }
+        self.redraw();
+    }
+
+    fn answer(&mut self, yes: bool) {
+        if self.asks.is_empty() {
+            return;
+        }
+        match (self.asks.remove(0).0, yes) {
+            (Ask::Unknown { path, .. }, _) => {
+                self.rules.set(&path, if yes { Verdict::Allow } else { Verdict::Block });
+            }
+            (Ask::Stuck { exe, .. }, true) => self.rules.force(&exe),
+            (Ask::Stuck { .. }, false) => {}
+        }
+        self.sync_order();
+        self.show_ask();
+    }
+
     fn on_focus(&mut self, event: Option<focus::Event>) {
+        self.sync_order();
         self.focus.save_session();
         if self.editing.is_some_and(|i| !self.focus.free(i)) {
             self.stop_editing();
@@ -636,12 +788,14 @@ impl App {
 
     fn check_plans(&mut self) {
         let now = blender::now();
+        self.show_ask();
         if let Some(event) = self.focus.tick(now) {
             unsafe {
                 let _ = MessageBeep(MB_ICONASTERISK);
             }
             self.on_focus(Some(event));
         }
+        self.sync_order();
         if let Some(total) = self.timer.finished(now) {
             unsafe {
                 let _ = MessageBeep(MB_ICONASTERISK);
@@ -948,6 +1102,10 @@ impl App {
             let last = match self.tab {
                 Tab::Clips => last_scroll(self.clips.items.len(), clip_rows(self.rows)),
                 Tab::Tools => last_scroll(self.todos.0.len(), todo_rows(self.rows)),
+                Tab::Focus if self.rules_open => {
+                    let most = |v| self.rules.with(v).len();
+                    last_scroll(most(Verdict::Allow).max(most(Verdict::Block)), task_rows(self.rows))
+                }
                 Tab::Focus => last_scroll(self.focus.plan.len(), task_rows(self.rows)),
                 _ => return,
             } as i32;
@@ -1171,6 +1329,7 @@ impl App {
             Action::TimerToggle => self.timer.toggle(blender::now()),
             Action::TimerStop => self.timer.stop(),
             Action::FocusStart => {
+                self.blocked.clear();
                 self.focus.start(blender::now());
                 self.on_focus(None);
                 self.open_task(0);
@@ -1183,6 +1342,35 @@ impl App {
                 self.focus.stop(blender::now());
                 self.on_focus(None);
             }
+            Action::QuietMode => {
+                self.quiet_mode = !self.quiet_mode;
+                let file = settings::data_file(QUIET_FILE);
+                let _ = if self.quiet_mode { std::fs::write(file, "1") } else { std::fs::remove_file(file) };
+                self.sync_order();
+            }
+            Action::RulesPage => {
+                self.leave_search();
+                self.rules_open = !self.rules_open;
+                self.scroll = 0;
+            }
+            Action::RuleSwap(from, i) => {
+                let rule = self.rules.with(from).get(i).map(|r| (r.exe.clone(), r.path.clone()));
+                if let Some((exe, path)) = rule {
+                    let to = if from == Verdict::Allow { Verdict::Block } else { Verdict::Allow };
+                    self.rules.set(if path.is_empty() { &exe } else { &path }, to);
+                }
+            }
+            Action::RuleRemove(from, i) => {
+                if let Some(exe) = self.rules.with(from).get(i).map(|r| r.exe.clone()) {
+                    self.rules.remove(&exe);
+                }
+            }
+            Action::RuleAdd(verdict, i) => {
+                if let Some(path) = self.unlisted().get(i) {
+                    self.rules.set(path, verdict);
+                }
+            }
+            Action::Answer(yes) => self.answer(yes),
             Action::TaskLink(i) => self.open_task(i),
             Action::TaskField if !self.typing => self.write_task(None),
             Action::TaskField => {}
@@ -1321,7 +1509,8 @@ impl App {
         let clicked = [VK_LBUTTON, VK_RBUTTON]
             .iter()
             .fold(false, |c, k| unsafe { GetAsyncKeyState(k.0 as i32) } != 0 || c);
-        let telling = self.mode == Mode::Strip && self.notice.as_ref().is_some_and(|n| n.1.is_some());
+        let asking = self.asks.first().is_some_and(|a| a.1.is_some());
+        let telling = self.mode == Mode::Strip && (asking || self.notice.as_ref().is_some_and(|n| n.1.is_some()));
         if self.pressed.is_some() || telling || self.pointer_inside() {
             self.outside = 0;
             return;
@@ -1353,6 +1542,8 @@ impl App {
                     &String::from_utf16_lossy(&class[..n]),
                 )
         };
+        // Tanınmayan bir oyun tam ekran açılırsa soru yine görünmeli.
+        let full = full && !self.asks.first().is_some_and(|a| a.1.is_some());
         if full != self.hidden {
             self.hidden = full;
             if full {
@@ -1480,11 +1671,16 @@ fn drag_out(hwnd: HWND, i: usize) {
 /// Kaydeder ve hemen çıkar. Müzik, ses ve disk işleri o sırada başka iş
 /// parçacıklarında sürer; parçaları sırayla sökmeye çalışmak onların altından
 /// belleği çeker ve program çökerdi. Kalanı Windows temizler.
-fn quit(hwnd: HWND) -> ! {
+fn quit(hwnd: HWND, restore: bool) -> ! {
     with_app(|a| {
         let _ = usage::save(&a.usage.lock().unwrap());
         a.focus.save_session();
     });
+    // Bar yokken bildirimler susturulmuş kalmasın. Bilgisayar kapanırken bu iş
+    // bir sonraki açılışa kalır.
+    if restore {
+        let _ = quiet::set(false);
+    }
     unsafe {
         let _ = RevokeDragDrop(hwnd);
         let _ = TerminateProcess(GetCurrentProcess(), 0);
@@ -1586,6 +1782,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }),
         WM_SEARCH => with_app(App::on_results),
         WM_RENDER => with_app(App::on_render),
+        WM_FOCUS => with_app(App::on_enforced),
         WM_CLIPBOARDUPDATE => with_app(App::on_clipboard),
         WM_CLIP => with_app(App::on_arrived),
         WM_CAPTURE => {
@@ -1652,10 +1849,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }),
         WM_DISPLAYCHANGE | WM_DPICHANGED => with_app(|a| a.place()),
         WM_DESTROY => {
-            quit(hwnd)
+            quit(hwnd, true)
         }
         // Bilgisayar kapanıyor: son dakikaların ekran süresi kaybolmasın.
-        WM_ENDSESSION if wp.0 != 0 => quit(hwnd),
+        WM_ENDSESSION if wp.0 != 0 => quit(hwnd, false),
         _ => None,
     };
     match handled {
@@ -1725,6 +1922,13 @@ fn main() -> Result<()> {
         blender::start(move |status| {
             slot.lock().unwrap().push(status);
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_RENDER, WPARAM(0), LPARAM(0));
+        });
+
+        let enforced = Arc::new(Mutex::new(Vec::new()));
+        let slot = enforced.clone();
+        let order_tx = enforce::start(move |event| {
+            slot.lock().unwrap().push(event);
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_FOCUS, WPARAM(0), LPARAM(0));
         });
 
         let batteries_shared = Arc::new(Mutex::new(Vec::new()));
@@ -1810,6 +2014,14 @@ fn main() -> Result<()> {
             focus: Focus::load(),
             draft: String::new(),
             editing: None,
+            rules: Rules::load(),
+            rules_open: false,
+            quiet_mode: settings::data_file(QUIET_FILE).exists(),
+            order: Order::default(),
+            order_tx,
+            enforced,
+            asks: Vec::new(),
+            blocked: Vec::new(),
             effect,
             tones: [[0.2; 3]; 2],
             tones_to: [[0.2; 3]; 2],

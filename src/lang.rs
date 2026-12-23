@@ -123,7 +123,26 @@ const TABLE: &[(&str, &str)] = &[
     ("Görev, dakika, istersen link: Matematik 40", "Task, minutes, optional link: Math 40"),
     ("ders", "work"),
     ("mola", "break"),
-    ("Odağı başlat", "Start focus"),
+    ("Yalnızca odak modu", "Just silence notifications"),
+    ("Odak modunu kapat", "Turn silence off"),
+    ("Bildirimler susuyor", "Notifications are silenced"),
+    ("Yasaklılar kapanır, bildirimler susar", "Closes blocked apps, silences notifications"),
+    ("İzinli ve yasaklı", "Allowed and blocked"),
+    ("İzinli", "Allowed"),
+    ("Yasaklı", "Blocked"),
+    ("Açık programlar", "Open apps"),
+    ("Geri", "Back"),
+    ("Hepsi listede.", "All of them are listed."),
+    ("İzin ver", "Allow"),
+    ("Yasakla", "Block"),
+    ("Zorla kapat", "Force quit"),
+    ("Bırak", "Leave it"),
+    ("listende yok, izin verilsin mi?", "is not on your lists. Allow it?"),
+    ("kapanmıyor. Zorla kapatılsın mı?", "is not closing. Force quit?"),
+    ("kapatıldı", "closed"),
+    ("Mola: her şey serbest", "Break: nothing is blocked"),
+    ("açık. Derse dön!", "is open. Back to work!"),
+    ("Bildirimler susturulamadı", "Could not silence notifications"),
     ("Odağı bitir", "End focus"),
     ("Bitti, sıradaki", "Done, next"),
     ("Linki aç", "Open link"),
@@ -148,6 +167,16 @@ pub fn t(text: &'static str) -> &'static str {
         return text;
     }
     TABLE.iter().find(|p| p.0 == text).map_or(text, |p| p.1)
+}
+
+/// "DGS modunu başlat"; ada göre cümle iki dilde farklı kurulur.
+pub fn start_mode(name: &str) -> String {
+    match (english(), name) {
+        (true, "") => "Start focus".into(),
+        (false, "") => "Odağı başlat".into(),
+        (true, n) => format!("Start {n} mode"),
+        (false, n) => format!("{n} modunu başlat"),
+    }
 }
 
 /// Yüzde işareti Türkçede önde durur.

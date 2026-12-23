@@ -169,6 +169,11 @@ impl Focus {
         self.session.as_ref().map_or(0.0, |s| (s.end - now).max(0.0))
     }
 
+    /// Ders sürüyor mu; molada yasaklar kalkar.
+    pub fn working(&self) -> bool {
+        self.current().is_some_and(|i| !self.plan[i].rest)
+    }
+
     /// Kalanın bütüne oranı.
     pub fn share(&self, now: f64) -> f32 {
         let total = self.current().map_or(1.0, |i| self.plan[i].secs());

@@ -245,7 +245,7 @@ fn windows_folder() -> &'static str {
     })
 }
 
-fn is_system(path: &str) -> bool {
+pub fn is_system(path: &str) -> bool {
     path.to_ascii_lowercase().starts_with(windows_folder())
         || std::env::current_exe().is_ok_and(|e| e.to_string_lossy().eq_ignore_ascii_case(path))
 }
@@ -290,6 +290,12 @@ fn process_path(h: &Handle) -> Option<String> {
 pub fn running_paths() -> std::collections::BTreeSet<String> {
     let path = |pid| open_process(pid).and_then(|h| process_path(&h));
     pids().into_iter().filter_map(path).filter(|p| !is_system(p)).collect()
+}
+
+/// Çalışan her süreç ve dosyası.
+pub fn processes_with_paths() -> Vec<(u32, String)> {
+    let path = |pid| Some((pid, process_path(&open_process(pid)?)?));
+    pids().into_iter().filter_map(path).collect()
 }
 
 /// Herhangi bir masaüstünde penceresi olan programlar.
@@ -346,7 +352,7 @@ fn store_id(pid: u32) -> Option<String> {
     (r == ERROR_SUCCESS && len > 1).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]))
 }
 
-fn terminate(pid: u32, path: &str) {
+pub fn terminate(pid: u32, path: &str) {
     unsafe {
         let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
         let Ok(h) = OpenProcess(access, false, pid).map(Handle) else { return };
