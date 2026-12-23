@@ -89,6 +89,8 @@ pub enum Action {
     /// Yalnızca bildirimleri susturan mod.
     QuietMode,
     RulesPage,
+    /// Tarayıcı eklentisini hazırla ve klasörünü aç.
+    Extension,
     /// Listedeki programı öbür tarafa geçir / listeden çıkar.
     RuleSwap(Verdict, usize),
     RuleRemove(Verdict, usize),
@@ -1506,7 +1508,14 @@ impl Renderer {
             let r = Rect::new(x, y + 32.0, w, TASK_H);
             self.text(t("Hepsi listede."), &self.fonts.small, r, look.muted, f);
         }
-        for (i, path) in v.unlisted.iter().take(rows).enumerate() {
+        let low = y + 254.0;
+        self.fill(Rect::new(x, low - 8.0, w, 1.0), 0.0, look.faint, f);
+        self.text(t("Siteler"), &self.fonts.header, Rect::new(x, low, w, 22.0), look.muted, f);
+        let r = Rect::new(x, low + 22.0, w, 22.0);
+        self.text("Instagram · YouTube Shorts", &self.fonts.body, r, look.text, f);
+        let r = Rect::new(x, low + 50.0, w, 28.0);
+        self.pill(t("Eklenti klasörünü aç"), Action::Extension, false, r, v, hits);
+        for (i, path) in v.unlisted.iter().take(7).enumerate() {
             let row = Rect::new(x, y + 32.0 + i as f32 * TASK_H, w, TASK_H - 2.0);
             self.icon(path, x + 4.0, row.y + 6.0, f);
             self.text(&app_name(path), &self.fonts.body, Rect::new(x + 28.0, row.y, w - 88.0, row.h), look.text, f);
@@ -2454,6 +2463,7 @@ mod tests {
             let has = |a: Action| hits.iter().any(|h| h.action == a);
             let told = v.notice.is_some() || v.ask.is_some();
             assert_eq!(has(Action::Answer(false)), name == "28-soru", "{name}");
+            assert_eq!(has(Action::Extension), name == "27-kurallar", "{name}");
             assert_eq!(has(Action::RuleAdd(Verdict::Block, 0)), name == "27-kurallar", "{name}");
             assert_eq!(has(Action::Toggle), track.is_some() && mode != Mode::Line && home && !told, "{name}");
             let song = Action::SongVolume(key_of("Brave"));

@@ -174,6 +174,12 @@ impl Focus {
         self.current().is_some_and(|i| !self.plan[i].rest)
     }
 
+    /// Süren ders görevinin bitişi ve adı.
+    pub fn lesson(&self) -> Option<(f64, &str)> {
+        let s = self.session.as_ref().filter(|_| self.working())?;
+        Some((s.end, &self.plan[s.done.len()].title))
+    }
+
     /// Kalanın bütüne oranı.
     pub fn share(&self, now: f64) -> f32 {
         let total = self.current().map_or(1.0, |i| self.plan[i].secs());

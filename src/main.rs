@@ -25,6 +25,7 @@ mod rules;
 mod search;
 mod settings;
 mod shelf;
+mod site;
 #[cfg(test)]
 mod stress;
 mod system;
@@ -229,6 +230,7 @@ struct App {
     editing: Option<usize>,
     rules: Rules,
     rules_open: bool,
+    site: site::Site,
     quiet_mode: bool,
     order: Order,
     order_tx: Sender<Order>,
@@ -676,6 +678,7 @@ impl App {
         if !working {
             self.asks.clear();
         }
+        self.site.publish(self.focus.lesson().map(|(end, task)| (end, self.rules.name.as_str(), task)));
         if order != self.order {
             self.order = order.clone();
             let _ = self.order_tx.send(order);
@@ -1353,6 +1356,16 @@ impl App {
                 self.rules_open = !self.rules_open;
                 self.scroll = 0;
             }
+            Action::Extension => {
+                if site::install().is_ok() {
+                    let path = site::folder().to_string_lossy().into_owned();
+                    search::open(&path);
+                    self.copy_text(path);
+                    self.go(Mode::Line);
+                    self.tell(lang::t("Eklentinin klasörü açıldı, yolu kopyalandı").into());
+                }
+                return;
+            }
             Action::RuleSwap(from, i) => {
                 let rule = self.rules.with(from).get(i).map(|r| (r.exe.clone(), r.path.clone()));
                 if let Some((exe, path)) = rule {
@@ -1675,6 +1688,7 @@ fn quit(hwnd: HWND, restore: bool) -> ! {
     with_app(|a| {
         let _ = usage::save(&a.usage.lock().unwrap());
         a.focus.save_session();
+        a.site.publish(None);
     });
     // Bar yokken bildirimler susturulmuş kalmasın. Bilgisayar kapanırken bu iş
     // bir sonraki açılışa kalır.
@@ -2016,6 +2030,7 @@ fn main() -> Result<()> {
             editing: None,
             rules: Rules::load(),
             rules_open: false,
+            site: site::Site::load(),
             quiet_mode: settings::data_file(QUIET_FILE).exists(),
             order: Order::default(),
             order_tx,

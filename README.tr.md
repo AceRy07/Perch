@@ -26,6 +26,7 @@ halindeyken ölçülebilir bir işlemci yükü yok.
 | **Ekran süresi** | Bugün ve son 7 gün, önde ve arkada. |
 | **Dosya rafı** | Dosyayı çizgiye bırak, başka yerde geri al. |
 | **Blender** | Render sürerken çizgi dolar, bitince haber verir. |
+| **Odak** | Sayaçlı ders planı. Yasakladığın programları kapatır, bildirimleri susturur; `eklenti` klasöründeki küçük tarayıcı eklentisiyle Instagram ve YouTube Shorts da kapanır. |
 | **Görünüm** | Dört tema, altı renk ve sesle oynayan arka planlar. |
 
 ## Kurulum
