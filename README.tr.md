@@ -64,3 +64,4 @@ salt okunur açılır, bağlantı şifrelidir ve doğrudan posta sağlayıcına 
 mailler bellekte taranır, kaydedilmez. Anahtar ve uygulama şifresi Windows
 Kimlik Bilgisi Yöneticisi'nde durur. Ayarlar, arama için dosya adları, ekran süresi, raf ve
 son açtıkların yalnızca kendi klasöründe durur.
+Bar çökerse nedenini aynı klasöre yazar (`cokme.txt`, `cokme.dmp`); hiçbir yere göndermez.

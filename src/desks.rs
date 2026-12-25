@@ -53,6 +53,7 @@ desktop!(IDesktop11, "3F07F4BE-B107-441A-AF0F-39D82529072C");
 desktop!(IDesktop10, "FF72FFDD-BE7E-43FC-9C03-AD81681E88E4");
 
 pub fn move_window(hwnd: isize, desktop: &GUID) -> Result<()> {
+    crate::recorder::step("tasi");
     unsafe {
         let shell: IServiceProvider = CoCreateInstance(&SHELL, None, CLSCTX_LOCAL_SERVER)?;
         let views: IViews = shell.QueryService(&IViews::IID)?;

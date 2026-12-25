@@ -53,6 +53,7 @@ features = [
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_IO",
@@ -79,11 +80,12 @@ features = [
 
 [features]
 # Bellek hatası avı için (src/guard.rs).
-nobetci = ["windows/Win32_System_Kernel"]
+nobetci = []
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
-strip = true
+# Çökme kaydındaki adresler satıra çevrilebilsin; exe büyümez, bilgi ayrı dosyadadır.
+debug = "line-tables-only"

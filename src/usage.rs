@@ -156,6 +156,9 @@ pub fn start() -> Arc<Mutex<Log>> {
         loop {
             std::thread::sleep(Duration::from_secs(EVERY as u64));
             round = round.wrapping_add(1);
+            if round % 6 == 0 {
+                crate::recorder::check();
+            }
             let here = someone_here();
             let window = front_window();
             if here

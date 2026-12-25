@@ -28,6 +28,7 @@ mod notion;
 mod phone;
 mod plan;
 mod quiet;
+mod recorder;
 mod render;
 mod report;
 mod rules;
@@ -708,6 +709,7 @@ impl App {
     }
 
     fn on_arrived(&mut self) {
+        recorder::step("pano");
         let arrived = std::mem::take(&mut *self.arrived.lock().unwrap());
         for a in arrived {
             match a {
@@ -745,6 +747,7 @@ impl App {
     }
 
     fn on_clipboard(&mut self) {
+        recorder::step("pano-oku");
         match clip::read(self.hwnd) {
             Some(Raw::Ready(data)) => {
                 let site = self.discord_site.is_some_and(|at| at.elapsed() < SECRET_FOR);
@@ -1762,6 +1765,7 @@ impl App {
 
     fn on_up(&mut self, x: f32, y: f32) {
         let Some(action) = self.pressed.take() else { return };
+        recorder::step("tik");
         unsafe {
             let _ = ReleaseCapture();
         }
@@ -2240,6 +2244,7 @@ impl App {
 
     /// Ekran veya ölçek değişince yerini ve çizim boyutunu yeniler.
     fn place(&mut self) {
+        recorder::step("ekran");
         let (monitor, rect, scale) = primary_monitor();
         self.monitor = monitor;
         self.mon_rect = rect;
@@ -2597,6 +2602,9 @@ fn main() -> Result<()> {
     }
     #[cfg(feature = "nobetci")]
     guard::install();
+    recorder::install();
+    #[cfg(debug_assertions)]
+    recorder::break_on_purpose();
     unsafe {
         let _instance = CreateMutexW(None, true, w!("PCBar.TekKopya"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {

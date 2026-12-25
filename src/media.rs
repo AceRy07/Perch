@@ -56,6 +56,7 @@ impl Drop for Watch {
 }
 
 fn watch_all(manager: &Manager, tx: &Sender<Cmd>) -> Result<Vec<Watch>> {
+    crate::recorder::step("oynatici");
     manager
         .GetSessions()?
         .into_iter()
@@ -219,6 +220,7 @@ fn read_cover(s: &Session) -> Result<Cover> {
 }
 
 fn read(s: &Session) -> Result<Track> {
+    crate::recorder::step("sarki");
     let props = s.TryGetMediaPropertiesAsync()?.join()?;
     let info = s.GetPlaybackInfo()?;
     let time = s.GetTimelineProperties()?;

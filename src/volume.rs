@@ -19,6 +19,7 @@ pub struct Volume {
 impl Volume {
     /// O an kullanılan hoparlör veya kulaklığa bağlanır.
     pub fn open() -> Result<Self> {
+        crate::recorder::step("seviye");
         unsafe {
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;

@@ -18,6 +18,7 @@ pub const SIDE: u32 = 128;
 
 /// Küçültür ve ortadan kare keser; video görselleri geniş gelir.
 pub fn load(source: &IRandomAccessStreamReference) -> Result<Cover> {
+    crate::recorder::step("kapak");
     unsafe {
         let stream: IStream = CreateStreamOverRandomAccessStream(&source.OpenReadAsync()?.join()?)?;
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -27,6 +28,7 @@ pub fn load(source: &IRandomAccessStreamReference) -> Result<Cover> {
 
 /// Masaüstünün duvar kağıdı.
 pub fn wallpaper() -> Result<Cover> {
+    crate::recorder::step("duvar");
     unsafe {
         let mut path = [0u16; 1024];
         let p = Some(path.as_mut_ptr().cast());

@@ -104,6 +104,7 @@ fn format() -> FORMATETC {
 }
 
 fn files(data: &IDataObject) -> Vec<String> {
+    crate::recorder::step("birak");
     let mut out = Vec::new();
     unsafe {
         let Ok(mut medium) = data.GetData(&format()) else { return out };
@@ -138,6 +139,7 @@ fn data_object(paths: &[String]) -> Option<IDataObject> {
 
 /// Dosyanın küçük resmi veya simgesi: kare, ön çarpımlı BGRA.
 pub fn picture(path: &str, side: i32) -> Option<Vec<u8>> {
+    crate::recorder::step("resim");
     unsafe {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
         let size = windows::Win32::Foundation::SIZE { cx: side, cy: side };

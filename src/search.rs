@@ -62,7 +62,7 @@ pub enum Cmd {
     Scanned,
 }
 
-struct App {
+pub(crate) struct App {
     item: Item,
     folded: Vec<u8>,
 }
@@ -341,6 +341,7 @@ fn load_recent() -> Vec<Item> {
 
 /// Spotify gibi adresle açılan uygulamalar için; barı bekletmez.
 pub fn open(target: &str) {
+    crate::recorder::step("ac");
     let target = target.to_string();
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -360,6 +361,7 @@ pub fn open(target: &str) {
 }
 
 fn launch(item: &Item, folder: bool) {
+    crate::recorder::step("baslat");
     unsafe {
         if folder && matches!(item.kind, Kind::File | Kind::Folder) {
             let mut id: *mut ITEMIDLIST = std::ptr::null_mut();
@@ -380,7 +382,8 @@ fn launch(item: &Item, folder: bool) {
 }
 
 /// Başlat menüsündeki her şey, mağaza uygulamaları dahil.
-fn apps() -> Result<Vec<App>> {
+pub(crate) fn apps() -> Result<Vec<App>> {
+    crate::recorder::step("liste");
     let mut out = Vec::new();
     unsafe {
         let folder: IShellItem = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None)?;

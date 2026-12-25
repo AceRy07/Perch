@@ -29,6 +29,7 @@ pub fn start(publish: impl Fn(Vec<Battery>) + Send + 'static) -> Sender<()> {
     std::thread::spawn(move || {
         let mut devices = Devices::default();
         loop {
+            crate::recorder::step("pil");
             let mut all = devices.read();
             // Aynı cihaz hem alıcısından hem Bluetooth'tan görünebilir.
             for b in read_bluetooth().into_iter().chain(read_controllers()).chain(read_laptop()) {
@@ -91,6 +92,7 @@ pub fn split(buf: &[u16]) -> Vec<String> {
 
 pub(crate) fn read_bluetooth() -> Vec<Battery> {
     const BY_ENUMERATOR_PRESENT: u32 = 0x101;
+    crate::recorder::step("bluetoot");
     let connected = connected();
     let mut out: Vec<Battery> = Vec::new();
     for bus in ["BTHENUM", "BTHLE", "BTHLEDevice", "BTHHFENUM"] {

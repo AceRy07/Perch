@@ -3064,6 +3064,7 @@ fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
 
 /// Dosyanın simgesi, ön çarpımlı BGRA.
 pub(crate) fn file_icon(path: &str, side: i32) -> Option<Vec<u8>> {
+    crate::recorder::step("simge");
     unsafe {
         let mut info = SHFILEINFOW::default();
         let size = size_of::<SHFILEINFOW>() as u32;

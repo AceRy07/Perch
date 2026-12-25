@@ -79,7 +79,8 @@ Discord app on your PC, and messages stay in memory, never saved. The inbox is o
 your mail provider, mails are checked in memory and never saved. The token and
 the app password are kept in Windows Credential Manager. What it keeps stays in its own folder: settings, the
 list of file names for search, screen time, the shelf, and the last things you
-opened. Delete the folder and it is all gone.
+opened. If the bar crashes it notes the cause there too (`cokme.txt`, `cokme.dmp`)
+and sends it nowhere. Delete the folder and it is all gone.
 
 ## Good to know
 

@@ -10,6 +10,7 @@
 /raf.txt
 /son-acilan.txt
 /cokme.txt
+/cokme.dmp
 /pano.txt
 /zamanlayici.txt
 /yapilacaklar.txt
@@ -26,3 +27,6 @@
 
 # Kişisel fikir listesi.
 /fikirler.md
+
+# Çökme kaydını okumak için, kurulu sürümün satır bilgisi.
+/semboller/

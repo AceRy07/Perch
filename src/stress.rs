@@ -51,6 +51,38 @@ fn zorla() {
                 mta_paths(|p| while go() { for x in p { drop(render::file_icon(x, 32)); } });
                 1
             })],
+            // PCBAR_DENEME: hemen kapanan zararsız bir program.
+            "ac" => vec![s.spawn(|| {
+                let exe = std::env::var("PCBAR_DENEME").unwrap();
+                count(Box::new(move || {
+                    search::open(&exe);
+                    std::thread::sleep(Duration::from_millis(60));
+                }))
+            })],
+            "liste" => vec![s.spawn(|| { mta(); count(Box::new(|| assert!(!search::apps().unwrap().is_empty()))) })],
+            "resim" => vec![s.spawn(|| {
+                sta();
+                let files: Vec<_> = std::fs::read_dir(r"C:\Windows\System32").unwrap().flatten().take(400).map(|f| f.path().to_string_lossy().into_owned()).collect();
+                let mut i = 0;
+                count(Box::new(move || {
+                    drop(shelf::picture(&files[i % files.len()], [32, 96][i % 2]));
+                    i += 1;
+                }))
+            })],
+            "izle" => vec![s.spawn(|| {
+                let fresh = Arc::new(Mutex::new(index::Fresh::default()));
+                index::drives().into_iter().for_each(|d| index::watch(d, fresh.clone()));
+                let folder = std::env::var("PCBAR_KLASOR").unwrap();
+                let mut i = 0u32;
+                let n = count(Box::new(move || {
+                    let f = format!("{folder}\\{}{}.txt", "uzun ad ğüş ".repeat(i as usize % 9), i % 50);
+                    let _ = std::fs::write(&f, "").and_then(|_| std::fs::rename(&f, format!("{f}x")));
+                    let _ = std::fs::remove_file(format!("{f}x"));
+                    i += 1;
+                }));
+                println!("görülen {}", fresh.lock().unwrap().paths.len());
+                n
+            })],
             "duvar" => vec![s.spawn(|| { sta(); count(Box::new(|| drop(cover::wallpaper()))) })],
             _ => panic!("iş yok"),
         };

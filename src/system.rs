@@ -155,6 +155,7 @@ impl Worker {
     }
 
     fn snapshot(&mut self) -> Snapshot {
+        crate::recorder::step("olcum");
         self.measure();
         let windows = windows();
         let mut apps: HashMap<u64, AppRow> = HashMap::new();
@@ -420,6 +421,7 @@ unsafe extern "system" fn collect(hwnd: HWND, out: LPARAM) -> BOOL {
 
 /// Görev çubuğunda da görünen pencereler ve bulundukları masaüstünün kimliği.
 pub(crate) fn windows() -> Vec<(Win, GUID)> {
+    crate::recorder::step("pencere");
     let mut all: Vec<HWND> = Vec::new();
     let mut out = Vec::new();
     unsafe {
@@ -530,6 +532,7 @@ fn desktop_name(id: &GUID) -> Option<String> {
 const SYSTEM_SOUNDS: &str = "Sistem sesleri";
 
 fn sessions() -> Result<Vec<(String, IAudioSessionControl2)>> {
+    crate::recorder::step("ses");
     let mut out = Vec::new();
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
