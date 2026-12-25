@@ -12,6 +12,7 @@ mod convert;
 mod cover;
 mod desks;
 mod devices;
+mod discord;
 mod enforce;
 #[cfg(feature = "nobetci")]
 mod guard;
@@ -44,7 +45,7 @@ mod volume;
 
 use logic::*;
 use media::Cmd;
-use render::{Action, Carry, Hit, Renderer, ShelfPage, View};
+use render::{MESSAGE_ROWS, Action, Carry, Hit, Renderer, ShelfPage, View};
 use search::{Item, Kind, Results};
 use shelf::Shelf;
 use capture::{Got, Want};
@@ -98,12 +99,21 @@ const WM_NOTION: u32 = WM_APP + 11;
 const WM_SOUND_FILE: u32 = WM_APP + 12;
 const WM_SHELF: u32 = WM_APP + 13;
 const WM_MAIL: u32 = WM_APP + 14;
+const WM_DISCORD: u32 = WM_APP + 15;
+const DISCORD_SITE: &str = "https://discord.com/developers/applications";
+/// Varsa Discord mesajları şeritte görünmez.
+const DISCORD_FILE: &str = "discord-sessiz.txt";
+/// Panelde tutulan son mesajlar.
+const MESSAGES: usize = 30;
+/// Discord sayfası açıldıktan sonra kopyalanan gizli anahtar bu süre geçmişe alınmaz.
+const SECRET_FOR: Duration = Duration::from_secs(1800);
 const APP_PASSWORDS: &str = "https://myaccount.google.com/apppasswords";
 /// Doğrulama kodları genelde bu kadar geçerlidir.
 const CODE_FOR: Duration = Duration::from_secs(600);
 const NOTION_SITE: &str = "https://app.notion.com/developers/connections";
 /// Cevaplanmayan soru şeritte bu kadar kalır, sonra yeniden sorulur.
 const ASK_FOR: Duration = Duration::from_secs(25);
+const MESSAGE_FOR: Duration = Duration::from_secs(8);
 
 const T_DWELL: usize = 1;
 const T_POINTER: usize = 2;
@@ -152,15 +162,25 @@ enum Ask {
     Marks { id: String, title: String },
     /// Mailden gelen doğrulama kodu.
     Code { from: String, code: String },
+    /// Discord'dan gelen mesaj ve ondan önce okunmadan geçenlerin sayısı.
+    Message(discord::Message, usize),
 }
 
 impl Ask {
+    fn lasts(&self) -> Duration {
+        if matches!(self, Ask::Message(..)) { MESSAGE_FOR } else { ASK_FOR }
+    }
+
     fn text(&self) -> String {
         match self {
             Ask::Unknown { name, .. } => format!("{name} {}", lang::t("listende yok, izin verilsin mi?")),
             Ask::Stuck { name, .. } => format!("{name} {}", lang::t("kapanmıyor. Zorla kapatılsın mı?")),
             Ask::Marks { title, .. } => format!("{title} {}", lang::t("bitti. Doğru ve yanlışını yazar mısın?")),
             Ask::Code { from, code } => format!("{from} {}: {code}", lang::t("kodu")),
+            Ask::Message(m, more) => {
+                let more = if *more > 0 { format!("  +{more}") } else { String::new() };
+                format!("{} · {}{more}\n{}", m.author, m.place(), m.line())
+            }
             Ask::Distracted(n) if lang::english() => format!("You switched apps {n} times in 5 minutes. Need a break?"),
             Ask::Distracted(n) => format!("5 dakikada {n} kez program değiştirdin, mola mı lazım?"),
         }
@@ -173,6 +193,7 @@ impl Ask {
             Ask::Distracted(_) => (lang::t("Mola ver"), lang::t("Devam et")),
             Ask::Marks { .. } => (lang::t("Yaz"), lang::t("Geç")),
             Ask::Code { .. } => (lang::t("Kopyala"), lang::t("Kapat")),
+            Ask::Message(..) => (lang::t("Aç"), lang::t("Kapat")),
         }
     }
 }
@@ -297,6 +318,16 @@ struct App {
     mail_news: Arc<Mutex<Vec<mail::News>>>,
     mail_open: bool,
     code: Option<(String, Instant)>,
+    discord: discord::Discord,
+    discord_status: discord::Status,
+    discord_news: Arc<Mutex<Vec<discord::News>>>,
+    /// Son mesajlar ve geldikleri saat; yenisi başta, yalnızca bellekte.
+    messages: Vec<(discord::Message, u32)>,
+    unread: bool,
+    message_popups: bool,
+    /// Yarım kalan formdaki uygulama kimliği; panel kapanınca silinmesin.
+    discord_id: String,
+    discord_site: Option<Instant>,
     /// Sonucu yazılan ders: kimliği ve adı.
     marking: Option<(String, String)>,
     form: [String; 4],
@@ -452,6 +483,10 @@ impl App {
             mail: &self.mail_status,
             mail_open: self.mail_open,
             code: self.code.as_ref().filter(|c| c.1.elapsed() < CODE_FOR).map(|c| c.0.as_str()),
+            discord: &self.discord_status,
+            messages: &self.messages,
+            unread: self.unread,
+            message_popups: self.message_popups,
             form: &self.form,
             form_at: self.form_at,
             calendar: calendar.as_ref(),
@@ -601,6 +636,10 @@ impl App {
         self.scroll = 0;
         self.hover = None;
         match tab {
+            Tab::Discord => {
+                self.unread = false;
+                self.form[0] = self.discord_id.clone();
+            }
             Tab::Search => {
                 self.query.clear();
                 self.items.clear();
@@ -662,7 +701,7 @@ impl App {
         match self.tab {
             Tab::Search => Some(&mut self.query),
             Tab::Tools if self.typing => Some(&mut self.typed),
-            Tab::Focus | Tab::Clips if self.typing && self.form_open() => Some(&mut self.form[self.form_at]),
+            Tab::Focus | Tab::Clips | Tab::Discord if self.typing && self.form_open() => Some(&mut self.form[self.form_at]),
             Tab::Focus if self.typing => Some(&mut self.draft),
             _ => None,
         }
@@ -708,6 +747,10 @@ impl App {
     fn on_clipboard(&mut self) {
         match clip::read(self.hwnd) {
             Some(Raw::Ready(data)) => {
+                let site = self.discord_site.is_some_and(|at| at.elapsed() < SECRET_FOR);
+                if site && matches!(&data, Data::Text(t) if discord::is_secret(t)) {
+                    return;
+                }
                 self.clips.push(data);
                 if self.tab == Tab::Clips && self.anim.is_none() {
                     self.redraw();
@@ -839,6 +882,9 @@ impl App {
     }
 
     fn close_form(&mut self) {
+        if self.tab == Tab::Discord && self.form_open() {
+            self.discord_id = std::mem::take(&mut self.form[0]);
+        }
         self.notion_open = false;
         self.mail_open = false;
         self.marking = None;
@@ -850,6 +896,7 @@ impl App {
         match self.tab {
             Tab::Focus => self.marking.is_some() || (self.notion_open && !self.notion.connected),
             Tab::Clips => self.mail_open && self.mail_status.address.is_empty(),
+            Tab::Discord => !self.discord_status.linked(),
             _ => false,
         }
     }
@@ -928,6 +975,82 @@ impl App {
         }
         if self.tab == Tab::Clips && self.anim.is_none() {
             self.redraw();
+        }
+    }
+
+    fn connect_discord(&mut self) {
+        let [id, secret, ..] = self.form.clone();
+        self.discord_status = discord::Status { phase: discord::Phase::Busy, ..Default::default() };
+        self.discord.send(discord::Cmd::Connect { id, secret });
+        self.redraw();
+    }
+
+    fn on_discord(&mut self) {
+        use discord::Phase;
+        let news = std::mem::take(&mut *self.discord_news.lock().unwrap());
+        for n in news {
+            match n {
+                discord::News::Status(s) => {
+                    let was = std::mem::replace(&mut self.discord_status, s);
+                    let s = &self.discord_status;
+                    let trying = matches!(was.phase, Phase::Busy | Phase::Asking);
+                    if s.linked() && !was.linked() {
+                        // Gizli anahtar artık kasada, ekrandaki kopyası gitsin.
+                        self.discord_id.clear();
+                        if self.tab == Tab::Discord {
+                            self.leave_search();
+                            self.form = Default::default();
+                        }
+                    }
+                    if self.discord_status.phase == Phase::Off {
+                        self.messages.clear();
+                        self.unread = false;
+                    }
+                    // İzin Discord penceresinde verilir; o sırada panel kapanmış olur.
+                    if trying && self.mode != Mode::Panel {
+                        match self.discord_status.phase {
+                            Phase::On => self.tell(lang::t("Discord bağlandı").into()),
+                            Phase::Off | Phase::Lapsed => self.tell(lang::t("Discord bağlanamadı, nedeni Discord sayfasında").into()),
+                            _ => {}
+                        }
+                    }
+                }
+                discord::News::Message(m) => self.on_message(m),
+            }
+        }
+        if self.anim.is_none() && (self.mode == Mode::Strip || (self.mode == Mode::Panel && self.tab == Tab::Discord)) {
+            self.redraw();
+        }
+    }
+
+    fn on_message(&mut self, m: discord::Message) {
+        self.messages.insert(0, (m.clone(), plan::second_of_day()));
+        self.messages.truncate(MESSAGES);
+        let reading = self.mode == Mode::Panel && self.tab == Tab::Discord;
+        if reading && self.scroll > 0 {
+            // Okunan satır yerinde kalsın.
+            self.scroll = (self.scroll + 1).min(last_scroll(self.messages.len(), MESSAGE_ROWS));
+        }
+        self.unread |= !reading;
+        let quiet = self.focus.working() || self.quiet_mode || !self.message_popups;
+        // Derste, tam ekranda ve bar kullanılırken yalnızca listeye girer.
+        if quiet || self.hidden || self.mode == Mode::Panel {
+            return;
+        }
+        let more = match self.asks.first() {
+            Some((Ask::Message(old, n), _)) if old.channel_id == m.channel_id => n + 1,
+            Some((Ask::Message(..), _)) | None => 0,
+            // Cevap bekleyen bir soru var, önüne geçilmez.
+            Some(_) => return,
+        };
+        self.asks.retain(|a| !matches!(a.0, Ask::Message(..)));
+        self.asks.push((Ask::Message(m, more), None));
+        self.show_ask();
+    }
+
+    fn open_message(&mut self, m: &discord::Message) {
+        if let Some(link) = m.link() {
+            search::open(&link);
         }
     }
 
@@ -1030,7 +1153,7 @@ impl App {
             rendering: self.render.job.is_some() || self.render.work.as_ref().is_some_and(|w| w.ended.is_none()),
         };
         if !working {
-            self.asks.retain(|a| matches!(a.0, Ask::Marks { .. } | Ask::Code { .. }));
+            self.asks.retain(|a| matches!(a.0, Ask::Marks { .. } | Ask::Code { .. } | Ask::Message(..)));
         }
         usage::LESSON.store(working, std::sync::atomic::Ordering::Relaxed);
         self.site.publish(self.focus.lesson().map(|(end, task)| (end, self.rules.name.as_str(), task)));
@@ -1072,8 +1195,8 @@ impl App {
 
     /// Sıradaki soruyu şeritte açar; tam ekran oyunda bile görünür.
     fn show_ask(&mut self) {
-        if let Some((_, Some(at))) = self.asks.first()
-            && at.elapsed() > ASK_FOR
+        if let Some((ask, Some(at))) = self.asks.first()
+            && at.elapsed() > ask.lasts()
         {
             self.asks.remove(0);
         }
@@ -1084,8 +1207,12 @@ impl App {
             return;
         }
         *at = Some(Instant::now());
+        // Mesajın sesini Discord zaten çalar.
+        let silent = matches!(ask, Ask::Message(..));
         self.check_fullscreen();
-        self.sound.play();
+        if !silent {
+            self.sound.play();
+        }
         if self.mode == Mode::Line {
             self.go(Mode::Strip);
         }
@@ -1107,6 +1234,11 @@ impl App {
             }
             (Ask::Marks { id, title }, true) => return self.open_marks(id, title),
             (Ask::Code { .. }, true) => self.copy_code(),
+            (Ask::Message(m, _), true) => {
+                self.unread = false;
+                self.open_message(&m);
+            }
+            (Ask::Message(..), false) => {}
             (Ask::Stuck { .. } | Ask::Distracted(_) | Ask::Marks { .. } | Ask::Code { .. }, false) => {}
         }
         self.sync_order();
@@ -1232,6 +1364,7 @@ impl App {
                 }
                 VK_RETURN if self.marking.is_some() => self.save_marks(),
                 VK_RETURN if self.mail_open => self.connect_mail(),
+                VK_RETURN if self.tab == Tab::Discord => self.connect_discord(),
                 VK_RETURN => self.connect_notion(),
                 _ => {}
             }
@@ -1489,6 +1622,7 @@ impl App {
             }
             let last = match self.tab {
                 Tab::Clips => last_scroll(self.clips.items.len(), clip_rows(self.rows)),
+                Tab::Discord => last_scroll(self.messages.len(), MESSAGE_ROWS),
                 Tab::Tools => last_scroll(self.todos.0.len(), todo_rows(self.rows)),
                 Tab::Shelf if self.shelf_page != ShelfPage::Files => self.shelf.items.len().saturating_sub(5),
                 Tab::Focus if self.rules_open => {
@@ -1834,6 +1968,33 @@ impl App {
                 self.copy_code();
                 return self.go(Mode::Line);
             }
+            Action::DiscordSite => {
+                self.discord_site = Some(Instant::now());
+                search::open(DISCORD_SITE);
+            }
+            Action::DiscordAddress => {
+                self.copy_text(discord::REDIRECT.into());
+                self.tell(format!("{}: {}", lang::t("Yazı kopyalandı"), discord::REDIRECT));
+            }
+            Action::DiscordConnect => self.connect_discord(),
+            Action::DiscordAgain => self.discord.send(discord::Cmd::Again),
+            Action::DiscordUnlink => self.discord.send(discord::Cmd::Disconnect),
+            Action::DiscordMic => self.discord.send(discord::Cmd::Mic),
+            Action::DiscordEars => self.discord.send(discord::Cmd::Ears),
+            Action::DiscordLeave => self.discord.send(discord::Cmd::Leave),
+            Action::DiscordBack => self.discord.send(discord::Cmd::Back),
+            Action::DiscordClear => self.messages.clear(),
+            Action::DiscordPopups => {
+                self.message_popups = !self.message_popups;
+                let file = settings::data_file(DISCORD_FILE);
+                let _ = if self.message_popups { std::fs::remove_file(file) } else { std::fs::write(file, "1") };
+            }
+            Action::DiscordMessage(i) => {
+                if let Some((m, _)) = self.messages.get(i).cloned() {
+                    self.open_message(&m);
+                    return self.go(Mode::Line);
+                }
+            }
             Action::IslandPage => {
                 self.leave_search();
                 self.island_open = !self.island_open;
@@ -2065,7 +2226,7 @@ impl App {
                 )
         };
         // Tanınmayan bir oyun tam ekran açılırsa soru yine görünmeli.
-        let full = full && !self.asks.first().is_some_and(|a| a.1.is_some());
+        let full = full && !self.asks.first().is_some_and(|a| a.1.is_some() && !matches!(a.0, Ask::Message(..)));
         if full != self.hidden {
             self.hidden = full;
             if full {
@@ -2331,6 +2492,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_FOCUS => with_app(App::on_enforced),
         WM_NOTION => with_app(App::on_notion),
         WM_MAIL => with_app(App::on_mail),
+        WM_DISCORD => with_app(App::on_discord),
         WM_SHELF => with_app(App::on_shelf_news),
         WM_CLIPBOARDUPDATE => with_app(App::on_clipboard),
         WM_CLIP => with_app(App::on_arrived),
@@ -2499,6 +2661,13 @@ fn main() -> Result<()> {
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_MAIL, WPARAM(0), LPARAM(0));
         });
 
+        let discord_news = Arc::new(Mutex::new(Vec::new()));
+        let slot = discord_news.clone();
+        let discord = discord::start(move |news| {
+            slot.lock().unwrap().push(news);
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_DISCORD, WPARAM(0), LPARAM(0));
+        });
+
         let shelf_news = Arc::new(Mutex::new(Vec::new()));
         let slot = shelf_news.clone();
         let converter = convert::Converter::start(move |status| {
@@ -2621,6 +2790,14 @@ fn main() -> Result<()> {
             mail_status: Default::default(),
             mail_news,
             mail_open: false,
+            discord,
+            discord_status: Default::default(),
+            discord_news,
+            messages: Vec::new(),
+            unread: false,
+            message_popups: !settings::data_file(DISCORD_FILE).exists(),
+            discord_id: String::new(),
+            discord_site: None,
             code: None,
             marking: None,
             form: Default::default(),

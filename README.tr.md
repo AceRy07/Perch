@@ -26,6 +26,7 @@ halindeyken ölçülebilir bir işlemci yükü yok.
 | **Ekran süresi** | Bugün ve son 7 gün, önde ve arkada. |
 | **Dosya rafı** | Dosyayı çizgiye bırak, başka yerde geri al. |
 | **Mail kodu** | Mailine doğrulama kodu gelince barda görünür, tek tıkla kopyalanır. Gmail, iCloud, Yahoo, Yandex ve diğer IMAP postaları, uygulama şifresiyle. |
+| **Discord** | Ses kanalında kim var, kim konuşuyor; mikrofon, kulaklık ve çıkma düğmeleri. Discord'un bildirdiği mesajlar kimden, hangi kanaldan ve ne olduğuyla barda görünür. Kendi ücretsiz Discord uygulamanı açman gerekir, adımlar barda yazar. |
 | **Telefona gönder** | QR kodu okut, raftaki dosyaları kendi Wi-Fi ağından indir ya da geri dosya yolla. Dosyalar ağından dışarı çıkmaz. |
 | **Dönüştür** | Video, ses, resim ve GIF; bilgisayarındaki [FFmpeg](https://ffmpeg.org) ile. |
 | **Blender** | Render sürerken çizgi dolar, bitince haber verir. Pencere açmadan çalışan Blender'ın (örneğin bir yapay zekâ ajanının) projesini, adımını ve süresini gösterir. |
@@ -55,8 +56,10 @@ cihazları hiçbir uygulama gösteremez.
 
 ## Gizlilik
 
-PCBar internete iki şey için, onlar da sen bağlarsan çıkar: biten derslerini
-kendi Notion'una yazmak ve gelen kutunda doğrulama kodu beklemek. Posta kutusu
+PCBar internete üç şey için, onlar da sen bağlarsan çıkar: biten derslerini
+kendi Notion'una yazmak, gelen kutunda doğrulama kodu beklemek ve Discord'dan izin
+almak. İzinden sonra yalnızca bilgisayarındaki Discord uygulamasıyla konuşur,
+mesajlar bellekte durur, kaydedilmez. Posta kutusu
 salt okunur açılır, bağlantı şifrelidir ve doğrudan posta sağlayıcına gider;
 mailler bellekte taranır, kaydedilmez. Anahtar ve uygulama şifresi Windows
 Kimlik Bilgisi Yöneticisi'nde durur. Ayarlar, arama için dosya adları, ekran süresi, raf ve

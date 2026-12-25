@@ -6,6 +6,7 @@ use crate::capture::{self, Want};
 use crate::clip::{Clip, Data};
 use crate::convert::{self, Recipe};
 use crate::cover::{self, Cover};
+use crate::discord;
 use crate::focus::Focus;
 use crate::island::Island;
 use crate::lang::{self, english, percent, t};
@@ -80,6 +81,22 @@ pub enum Action {
     MailLeave,
     /// Son gelen doğrulama kodunu kopyalar.
     MailCopy,
+    DiscordSite,
+    /// Yönlendirme adresini kopyalar.
+    DiscordAddress,
+    DiscordConnect,
+    DiscordAgain,
+    DiscordUnlink,
+    DiscordMic,
+    DiscordEars,
+    /// Ses kanalından çıkar.
+    DiscordLeave,
+    DiscordBack,
+    /// Mesajın kanalını Discord'da açar.
+    DiscordMessage(usize),
+    DiscordClear,
+    /// Gelen mesaj şeritte görünsün mü.
+    DiscordPopups,
     PhonePage,
     PhoneOpen,
     /// Dosyayı gönderilenlere ekle veya çıkar.
@@ -278,6 +295,11 @@ pub struct View<'a> {
     pub shelf_page: ShelfPage,
     pub mail: &'a mail::Status,
     pub mail_open: bool,
+    pub discord: &'a discord::Status,
+    /// Son mesajlar ve günün kaçıncı saniyesinde geldikleri.
+    pub messages: &'a [(discord::Message, u32)],
+    pub unread: bool,
+    pub message_popups: bool,
     /// Son gelen doğrulama kodu.
     pub code: Option<&'a str>,
     /// Telefon sayfasının adresi; ağ yoksa boş.
@@ -359,6 +381,16 @@ const PREV: &str = "\u{E892}";
 const NEXT: &str = "\u{E893}";
 /// Buzlu zemin için küçültülmüş görüntünün boyutu.
 const FROST: (i32, i32) = (100, 65);
+
+const MIC: &str = "\u{E720}";
+const EARS: &str = "\u{E7F6}";
+const CHAT: &str = "\u{E8BD}";
+const HANGUP: &str = "\u{E778}";
+/// Discord sayfasında sığan mesaj ve kişi.
+pub const MESSAGE_ROWS: usize = 6;
+const PEOPLE_ROWS: usize = 7;
+/// Konuşan kişinin rengi.
+const TALK: [f32; 4] = [0.20, 0.78, 0.45, 1.0];
 
 const BACKWARD: &str = "\u{E76B}";
 const FORWARD: &str = "\u{E76C}";
@@ -596,6 +628,7 @@ impl Renderer {
             Tab::Focus => self.focus(v, hits),
             Tab::Usage => self.usage(v, hits),
             Tab::Shelf => self.shelf(v, hits),
+            Tab::Discord => self.discord(v, hits),
             Tab::Look => self.looks(v, hits),
         }
         self.batteries(v);
@@ -847,8 +880,16 @@ impl Renderer {
         let f = v.fade;
         if let Some((text, yes, no)) = v.ask {
             let look = self.look.get();
-            self.text(FLAG, &self.fonts.icon, Rect::new(x + 10.0, y, 28.0, 40.0), self.accent(v, 0.55), f);
-            self.fitted(text, &self.fonts.fit_strip, Rect::new(x + 46.0, y + 2.0, 280.0, 36.0), look.text, f);
+            // İki satırlı olan gelen mesajdır: üstte kimden, altta ne yazdığı.
+            let lines = text.split_once('\n');
+            let glyph = if lines.is_some() { CHAT } else { FLAG };
+            self.text(glyph, &self.fonts.icon, Rect::new(x + 10.0, y, 28.0, 40.0), self.accent(v, 0.55), f);
+            if let Some((who, what)) = lines {
+                self.text(who, &self.fonts.tiny, Rect::new(x + 46.0, y + 3.0, 280.0, 15.0), look.muted, f);
+                self.text(what, &self.fonts.body, Rect::new(x + 46.0, y + 17.0, 280.0, 20.0), look.text, f);
+            } else {
+                self.fitted(text, &self.fonts.fit_strip, Rect::new(x + 46.0, y + 2.0, 280.0, 36.0), look.text, f);
+            }
             self.pill(yes, Action::Answer(true), true, Rect::new(x + 334.0, y + 6.0, 88.0, 28.0), v, hits);
             self.pill(no, Action::Answer(false), false, Rect::new(x + 428.0, y + 6.0, 80.0, 28.0), v, hits);
             return;
@@ -865,6 +906,15 @@ impl Renderer {
             self.text(device(b.kind), &self.fonts.icon_small, Rect::new(at, y, 16.0, 40.0), LOW, f);
             self.text(&percent(b.percent as f32), &self.fonts.small_right, Rect::new(at + 12.0, y, 36.0, 40.0), LOW, f);
         }
+        let voice = v.discord.voice.as_ref();
+        if let (None, Some(voice)) = (v.track, voice) {
+            let name = Rect::new(x + 42.0, y, 300.0, 40.0);
+            self.text(CHAT, &self.fonts.icon, Rect::new(x + 10.0, y, 28.0, 40.0), self.accent(v, 0.55), f);
+            let line = format!("{} · {} {}", room(voice), voice.people.len(), t("kişi"));
+            self.text(&line, &self.fonts.body, name, self.look.get().text, f);
+            self.talk(v, x + if low.is_some() { 370.0 } else { 440.0 }, y + 4.0, 32.0, hits);
+            return;
+        }
         let Some(t) = v.track else {
             self.text(NOTE, &self.fonts.icon, Rect::new(x + 10.0, y, 28.0, 40.0), self.accent(v, 0.55), f);
             self.text(lang::t("Müzik çalmıyor"), &self.fonts.body, Rect::new(x + 42.0, y, 340.0, 40.0), self.look.get().muted, f);
@@ -876,9 +926,13 @@ impl Renderer {
             self.bars(v, left, y + 20.0);
             left += 28.0;
         }
-        let name = Rect::new(left, y + 2.0, x + 364.0 - left, 36.0);
+        // Ders ve zamanlayıcı saati daha önemlidir, o sırada düğmeler panelde kalır.
+        let talking = voice.is_some() && low.is_none() && !v.focus.on() && !v.timer.on();
+        let name = Rect::new(left, y + 2.0, x + if talking { 350.0 } else { 364.0 } - left, 36.0);
         self.fitted(&heading(t), &self.fonts.fit_strip, name, self.look.get().text, f);
-        if low.is_none() && (v.focus.on() || v.timer.on()) {
+        if talking {
+            self.talk(v, x + 354.0, y + 4.0, 31.0, hits);
+        } else if low.is_none() && (v.focus.on() || v.timer.on()) {
             let r = Rect::new(x + 356.0, y, 56.0, 40.0);
             let left = if v.focus.on() { v.focus.clock(v.now) } else { v.timer.text(v.now) };
             self.text(&left, &self.fonts.small_right, r, self.accent(v, 0.55), f);
@@ -1192,7 +1246,7 @@ impl Renderer {
 
     /// Sayfa simgeleri, pillerin sağındaki boşlukta.
     fn tabs(&self, v: &View, hits: &mut Vec<Hit>) {
-        const CELL: f32 = 31.0;
+        const CELL: f32 = 27.5;
         let y = v.shape.y + 212.0 + v.rows as f32 * ROW_H;
         let left = 770.0 - CELL * Tab::ALL.len() as f32;
         for (i, tab) in Tab::ALL.into_iter().enumerate() {
@@ -1210,12 +1264,207 @@ impl Renderer {
                 Tab::Focus => FLAG,
                 Tab::Usage => CLOCK,
                 Tab::Shelf => BOX,
+                Tab::Discord => CHAT,
                 Tab::Look => PAINT,
             };
             let c = if on { self.accent(v, 0.55) } else { self.look.get().muted };
             self.text(glyph, &self.fonts.icon, area, c, v.fade);
+            if tab == Tab::Discord && v.unread {
+                self.fill(Rect::new(area.x + CELL - 8.0, area.y + 4.0, 6.0, 6.0), 3.0, DANGER, v.fade);
+            }
             hits.push(Hit { area, track: area, action });
         }
+    }
+
+    /// Mikrofon ve kulaklık düğmesi; kapalı olan kırmızı ve üstü çizilidir.
+    fn talk(&self, v: &View, x: f32, y: f32, step: f32, hits: &mut Vec<Hit>) {
+        let d = v.discord;
+        let look = self.look.get();
+        for (i, (glyph, action, off)) in
+            [(MIC, Action::DiscordMic, d.mute || d.deaf), (EARS, Action::DiscordEars, d.deaf)].into_iter().enumerate()
+        {
+            let left = x + i as f32 * step;
+            self.button(glyph, action, left, y, v, if off { DANGER } else { look.text }, hits);
+            if off {
+                self.strike(left + 16.0, y + 16.0, 8.0, v.fade);
+            }
+        }
+    }
+
+    fn strike(&self, x: f32, y: f32, half: f32, alpha: f32) {
+        self.set(DANGER, alpha);
+        let (a, b) = (Vector2 { x: x - half, y: y + half }, Vector2 { x: x + half, y: y - half });
+        unsafe { self.canvas().DrawLine(a, b, &self.brush, 1.6, &self.round) };
+    }
+
+    fn discord(&self, v: &View, hits: &mut Vec<Hit>) {
+        use discord::Phase;
+        match v.discord.phase {
+            Phase::Off | Phase::Busy => self.discord_form(v, hits),
+            Phase::Asking => {
+                let (x, y, f) = (30.0, v.shape.y + 14.0, v.fade);
+                let look = self.look.get();
+                self.text("Discord", &self.fonts.header, Rect::new(x, y, 300.0, 26.0), look.muted, f);
+                let r = Rect::new(x, y + 112.0, 740.0, 28.0);
+                self.text(t("Discord'da açılan pencerede izin ver"), &self.fonts.now, r, self.accent(v, 0.55), f);
+                let more = t("Pencere üç dakika bekler. İzin verince burası kendiliğinden açılır.");
+                self.text(more, &self.fonts.center, Rect { y: r.y + 34.0, h: 22.0, ..r }, look.muted, f);
+            }
+            Phase::Away | Phase::On | Phase::Lapsed => {
+                self.voice(v, hits);
+                self.messages(v, hits);
+            }
+        }
+    }
+
+    fn voice(&self, v: &View, hits: &mut Vec<Hit>) {
+        use discord::Phase;
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 340.0, v.fade);
+        let (look, d) = (self.look.get(), v.discord);
+        self.text(t("Ses kanalı"), &self.fonts.header, Rect::new(x, y, 180.0, 26.0), look.muted, f);
+        self.pill(t("Bağlantıyı kes"), Action::DiscordUnlink, false, Rect::new(x + w - 112.0, y, 112.0, 26.0), v, hits);
+        let middle = Rect::new(x, y + 118.0, w, 24.0);
+        let say = |s: &str| self.text(s, &self.fonts.center, middle, look.muted, f);
+        match d.phase {
+            Phase::Lapsed => {
+                say(t("Discord izninin süresi doldu."));
+                let r = Rect::new(x + 90.0, y + 152.0, 160.0, 34.0);
+                return self.pill(t("Yeniden izin ver"), Action::DiscordAgain, true, r, v, hits);
+            }
+            Phase::Away if d.fail == Some(discord::Fail::Offline) => {
+                return say(t("İnternet yok, gelince kendiliğinden bağlanır."));
+            }
+            Phase::Away => return say(t("Discord kapalı. Açılınca kendiliğinden bağlanır.")),
+            _ => {}
+        }
+        let buttons = y + 284.0;
+        let Some(voice) = &d.voice else {
+            say(t(if d.no_voice { "Discord ses bilgisini vermedi." } else { "Şu an bir ses kanalında değilsin." }));
+            if let Some((_, name)) = &d.last {
+                let name = if name.is_empty() { t("Özel arama") } else { name };
+                let r = Rect::new(x + 60.0, y + 152.0, 220.0, 34.0);
+                self.pill(&format!("{} {name}", t("Geri dön:")), Action::DiscordBack, true, r, v, hits);
+            }
+            return self.talk(v, x + 136.0, buttons, 36.0, hits);
+        };
+        self.text(&room(voice), &self.fonts.title, Rect::new(x, y + 32.0, w - 60.0, 26.0), look.text, f);
+        self.text(&voice.guild, &self.fonts.tiny, Rect::new(x, y + 55.0, w - 60.0, 16.0), look.muted, f);
+        let count = format!("{} {}", voice.people.len(), t("kişi"));
+        self.text(&count, &self.fonts.small_right, Rect::new(x + w - 60.0, y + 32.0, 60.0, 26.0), look.muted, f);
+        // Sığmayan varsa son satır kaç kişi kaldığını söyler.
+        let many = voice.people.len() > PEOPLE_ROWS;
+        let shown = if many { PEOPLE_ROWS - 1 } else { PEOPLE_ROWS };
+        for (i, p) in voice.people.iter().take(shown).enumerate() {
+            let top = y + 78.0 + i as f32 * 28.0;
+            let face = Rect::new(x + 2.0, top + 2.0, 24.0, 24.0);
+            if p.speaking {
+                let ring = Rect::new(face.x - 2.0, face.y - 2.0, 28.0, 28.0);
+                self.fill(ring, 14.0, TALK, f);
+            }
+            self.fill(face, 12.0, face_color(&p.id), f);
+            let first: String = p.name.chars().next().into_iter().flat_map(char::to_uppercase).collect();
+            self.text(&first, &self.fonts.center, face, [1.0; 4], f);
+            let quiet = p.mute || p.deaf;
+            let c = if quiet && !p.speaking { look.muted } else { look.text };
+            self.text(&p.name, &self.fonts.body, Rect::new(x + 36.0, top, w - 96.0, 28.0), c, f);
+            for (glyph, left) in [(MIC, 44.0), (EARS, 22.0)] {
+                if (glyph == MIC && quiet) || (glyph == EARS && p.deaf) {
+                    let r = Rect::new(x + w - left, top, 20.0, 28.0);
+                    self.text(glyph, &self.fonts.icon_small, r, DANGER, f);
+                    self.strike(r.x + 10.0, top + 14.0, 6.0, f);
+                }
+            }
+        }
+        if many {
+            let r = Rect::new(x + 36.0, y + 78.0 + shown as f32 * 28.0, w - 36.0, 28.0);
+            self.text(&format!("+{} {}", voice.people.len() - shown, t("kişi")), &self.fonts.small, r, look.muted, f);
+        }
+        self.talk(v, x + 100.0, buttons, 36.0, hits);
+        self.button(HANGUP, Action::DiscordLeave, x + 208.0, buttons, v, DANGER, hits);
+    }
+
+    fn messages(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (400.0, v.shape.y + 14.0, 370.0, v.fade);
+        let look = self.look.get();
+        self.fill(Rect::new(x - 15.0, y + 4.0, 1.0, 316.0), 0.0, look.faint, f);
+        self.text(t("Son mesajlar"), &self.fonts.header, Rect::new(x, y, 120.0, 26.0), look.muted, f);
+        self.switch(t("Barda göster"), Action::DiscordPopups, v.message_popups, x + w - 144.0, y, 86.0, v, hits);
+        if v.messages.is_empty() {
+            let r = Rect::new(x, y + 118.0, w, 24.0);
+            if v.discord.no_messages {
+                self.text(t("Discord mesaj bildirimlerini vermedi."), &self.fonts.center, r, DANGER, f);
+            } else {
+                self.text(t("Discord'un sana bildirdiği mesajlar burada görünür."), &self.fonts.center, r, look.muted, f);
+                let r = Rect { y: r.y + 24.0, ..r };
+                self.text(t("Etiketler, özel mesajlar ve bildirimi açık kanallar."), &self.fonts.center, r, look.muted, f);
+            }
+            return;
+        }
+        self.pill(t("Temizle"), Action::DiscordClear, false, Rect::new(x + w - 226.0, y, 72.0, 26.0), v, hits);
+        let from = v.scroll.min(last_scroll(v.messages.len(), MESSAGE_ROWS));
+        for (i, (m, at)) in v.messages.iter().enumerate().skip(from).take(MESSAGE_ROWS) {
+            let r = Rect::new(x - 6.0, y + 34.0 + (i - from) as f32 * 48.0, w, 45.0);
+            let action = Action::DiscordMessage(i);
+            if v.hover == Some(action) {
+                self.fill(r, 8.0, look.faint, f);
+            }
+            let author = self.width(&m.author, &self.fonts.header).min(150.0) + 2.0;
+            self.text(&m.author, &self.fonts.header, Rect::new(x, r.y + 4.0, author, 18.0), look.text, f);
+            let place = Rect::new(x + author + 6.0, r.y + 4.0, w - author - 58.0, 18.0);
+            self.text(&m.place(), &self.fonts.tiny, place, look.muted, f);
+            let clock = format!("{:02}:{:02}", at / 3600, at / 60 % 60);
+            self.text(&clock, &self.fonts.small_right, Rect::new(x + w - 50.0, r.y + 4.0, 36.0, 18.0), look.muted, f);
+            let c = if m.media == discord::Media::None { look.text } else { self.accent(v, 0.55) };
+            self.text(&m.line(), &self.fonts.small, Rect::new(x, r.y + 22.0, w - 16.0, 20.0), c, f);
+            hits.push(Hit { area: r, track: r, action });
+        }
+        self.bar(v.messages.len(), MESSAGE_ROWS, from, x + w - 3.0, y + 34.0, 48.0, v);
+    }
+
+    fn discord_form(&self, v: &View, hits: &mut Vec<Hit>) {
+        use discord::Fail;
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.text("Discord", &self.fonts.header, Rect::new(x, y, 300.0, 26.0), look.muted, f);
+        let about = t("Ses kanalındakiler, mikrofon, kulaklık ve gelen mesajlar barda görünür.");
+        self.text(about, &self.fonts.body, Rect::new(x, y + 30.0, w, 24.0), look.text, f);
+        let steps = [
+            t("1. Discord sayfasını aç, \"New Application\" ile PCBar adında bir uygulama oluştur."),
+            t("2. \"OAuth2\" sayfasında \"Redirects\" bölümüne http://127.0.0.1 ekle ve kaydet."),
+            t("3. Aynı sayfadan \"Client ID\" ve \"Client Secret\" değerlerini kopyala, buraya yapıştır."),
+            t("4. Discord açıkken Bağla'ya bas, çıkan pencerede izin ver."),
+        ];
+        for (i, step) in steps.into_iter().enumerate() {
+            let r = Rect::new(x, y + 64.0 + i as f32 * 26.0, w - 180.0, 22.0);
+            self.text(step, &self.fonts.small, r, look.muted, f);
+        }
+        let r = Rect::new(x + w - 166.0, y + 61.0, 166.0, 26.0);
+        self.pill(t("Discord sayfasını aç"), Action::DiscordSite, false, r, v, hits);
+        self.pill(t("Adresi kopyala"), Action::DiscordAddress, false, Rect { y: r.y + 30.0, ..r }, v, hits);
+        let half = Rect::new(x, y + 180.0, 362.0, 36.0);
+        self.form_field(0, half, "Client ID", false, v, hits);
+        self.form_field(1, Rect { x: x + 378.0, ..half }, "Client Secret", true, v, hits);
+        let r = Rect::new(x + 270.0, y + 230.0, 200.0, 34.0);
+        if v.discord.phase == discord::Phase::Busy {
+            self.text(t("Bağlanıyor…"), &self.fonts.center, r, look.text, f);
+        } else {
+            self.pill(t("Bağla"), Action::DiscordConnect, true, r, v, hits);
+            let problem = v.discord.fail.as_ref().map(|p| match p {
+                Fail::Closed => t("Discord açık değil. Açıp yeniden dene.").to_string(),
+                Fail::Offline => t("Bağlanılamadı. İnterneti kontrol edip yeniden dene.").to_string(),
+                Fail::Id => t("Client ID tanınmadı. Yalnızca rakamlardan oluşur.").to_string(),
+                Fail::Secret => t("Client Secret kabul edilmedi. Tamamını kopyaladığından emin ol.").to_string(),
+                Fail::Redirect => t("Adres eksik: 2. adımdaki http://127.0.0.1 kayıtlı değil.").to_string(),
+                Fail::Denied => t("İzin verilmedi. Yeniden Bağla'ya basıp izin ver.").to_string(),
+                Fail::Vault => t("Şifre Windows'un kasasına yazılamadı.").to_string(),
+                Fail::Refused(why) => format!("{}: {why}", t("Discord kabul etmedi")),
+            });
+            if let Some(p) = problem {
+                self.text(&p, &self.fonts.center, Rect::new(x, y + 272.0, w, 22.0), DANGER, f);
+            }
+        }
+        let safe = t("Anahtar Windows'un kasasında durur. Mesajlar diske yazılmaz.");
+        self.text(safe, &self.fonts.center, Rect::new(x, y + 306.0, w, 22.0), look.muted, f);
     }
 
     /// Tutulan pencere farenin ucunda taşınır.
@@ -2747,6 +2996,19 @@ fn blur(px: &[u8], w: usize, h: usize) -> Vec<u8> {
 }
 
 /// 2613051 -> "2.613.051"
+/// Kanalın adı; özel aramanın adı yoktur.
+fn room(voice: &discord::Voice) -> String {
+    if voice.name.is_empty() { t("Özel arama").into() } else { voice.name.clone() }
+}
+
+/// Kişinin dairesi hep aynı renkte olur.
+fn face_color(id: &str) -> [f32; 4] {
+    const COLORS: [[f32; 3]; 6] =
+        [[0.35, 0.40, 0.95], [0.80, 0.35, 0.55], [0.85, 0.50, 0.20], [0.20, 0.55, 0.65], [0.55, 0.35, 0.80], [0.35, 0.55, 0.30]];
+    let c = COLORS[id.bytes().map(usize::from).sum::<usize>() % COLORS.len()];
+    [c[0], c[1], c[2], 1.0]
+}
+
 fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -3019,6 +3281,13 @@ mod tests {
             ("42-mail", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("43-mail-bagli", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("44-kod", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
+            ("47-discord", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("48-discord-izin", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("49-discord-ses", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("50-discord-bos", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("51-serit-ses", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
+            ("52-serit-ses-muziksiz", Mode::Strip, None, &full, Theme::Purple, calm, None),
+            ("53-mesaj", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
             ("40-telefon", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("41-donustur", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("35-atla", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
@@ -3125,6 +3394,42 @@ mod tests {
         ];
         let mailed = mail::Status { address: "ornek@gmail.com".into(), ..Default::default() };
         let unmailed = mail::Status { fail: Some(mail::Fail::Password), ..Default::default() };
+        let english = english();
+        let pick = |tr: &str, en: &str| if english { en } else { tr }.to_string();
+        let someone = |id: &str, name: String, mute, deaf, speaking| discord::Person { id: id.into(), name, mute, deaf, speaking };
+        let mut people = vec![
+            someone("1", pick("Örnek Ali", "Sample Alex"), false, false, true),
+            someone("2", pick("Örnek Ece", "Sample Erin"), true, false, false),
+            someone("3", pick("Örnek Can", "Sample Chris"), true, true, false),
+        ];
+        people.extend((4..10).map(|i| someone(&i.to_string(), format!("Kişi {i}"), false, false, false)));
+        let voice = discord::Voice { id: "5".into(), name: pick("Sohbet", "Lounge"), guild: pick("Örnek Sunucu", "Sample Server"), people };
+        let talking = discord::Status { phase: discord::Phase::On, voice: Some(voice), mute: true, ..Default::default() };
+        let alone = discord::Status { phase: discord::Phase::On, last: Some(("5".into(), "Sohbet".into())), ..Default::default() };
+        let refused = discord::Status { fail: Some(discord::Fail::Redirect), ..Default::default() };
+        let asking = discord::Status { phase: discord::Phase::Asking, ..Default::default() };
+        let mail_of = |media, count, text: &str| discord::Message {
+            channel_id: "7".into(),
+            guild_id: "8".into(),
+            author: pick("Örnek Ece", "Sample Erin"),
+            channel: pick("genel", "general"),
+            guild: pick("Örnek Sunucu", "Sample Server"),
+            media,
+            count,
+            text: text.into(),
+        };
+        let messages: Vec<(discord::Message, u32)> = [
+            mail_of(discord::Media::None, 0, "akşam oyuna geliyor musun, saat dokuz gibi toplanırız diye düşündük hepimiz"),
+            mail_of(discord::Media::Image, 3, "böyle oldu"),
+            mail_of(discord::Media::Gif, 1, ""),
+            discord::Message { channel: String::new(), guild: String::new(), guild_id: String::new(), ..mail_of(discord::Media::Audio, 1, "") },
+        ]
+        .into_iter()
+        .cycle()
+        .take(9)
+        .zip((0..).map(|i| 61_200 - i * 340))
+        .collect();
+        let popup = format!("{} · {}\n{}", messages[0].0.author, messages[0].0.place(), messages[0].0.line());
         let on_phone = phone::Status { met: true, sent: 1, now: Some(("tatil videosu.mp4".into(), 42)), ..Default::default() };
         let converting = convert::Status {
             file: r"D:\Videolar\tatil videosu.mp4".into(),
@@ -3188,6 +3493,7 @@ mod tests {
                     "21-araclar" => Tab::Tools,
                     "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" | "36-ada" | "37-ada-gece" | "38-ada-firtina" | "39-ada-ilk" => Tab::Focus,
                     "10-raf" | "11-raf-bos" | "40-telefon" | "41-donustur" => Tab::Shelf,
+                    "47-discord" | "48-discord-izin" | "49-discord-ses" | "50-discord-bos" => Tab::Discord,
                     "12-tema" => Tab::Look,
                     _ => Tab::Home,
                 },
@@ -3223,6 +3529,15 @@ mod tests {
                 },
                 mail: if name == "43-mail-bagli" { &mailed } else { &unmailed },
                 mail_open: name.contains("-mail"),
+                discord: match name {
+                    "48-discord-izin" => &asking,
+                    "49-discord-ses" | "51-serit-ses" | "52-serit-ses-muziksiz" => &talking,
+                    "50-discord-bos" => &alone,
+                    _ => &refused,
+                },
+                messages: if name == "49-discord-ses" { &messages } else { &[] },
+                unread: name == "3-panel",
+                message_popups: name != "50-discord-bos",
                 code: (name == "43-mail-bagli").then_some("482913"),
                 phone_url: "http://192.168.1.34:51877/kX7mQ2vR9tBnW4sL/",
                 phone: &on_phone,
@@ -3263,6 +3578,7 @@ mod tests {
                 blocked: Some("Discord · 2"),
                 ask: match name {
                     "28-soru" => Some((question.as_str(), t("İzin ver"), t("Yasakla"))),
+                    "53-mesaj" => Some((popup.as_str(), t("Aç"), t("Kapat"))),
                     "44-kod" => Some(("GitHub kodu: 048213", t("Kopyala"), t("Kapat"))),
                     _ => None,
                 },
@@ -3299,7 +3615,11 @@ mod tests {
             }
             let has = |a: Action| hits.iter().any(|h| h.action == a);
             let told = v.notice.is_some() || v.ask.is_some();
-            assert_eq!(has(Action::Answer(false)), ["28-soru", "44-kod"].contains(&name), "{name}");
+            assert_eq!(has(Action::Answer(false)), ["28-soru", "44-kod", "53-mesaj"].contains(&name), "{name}");
+            assert_eq!(has(Action::DiscordConnect), name == "47-discord", "{name}");
+            assert_eq!(has(Action::DiscordLeave) && has(Action::DiscordMessage(5)), name == "49-discord-ses", "{name}");
+            assert_eq!(has(Action::DiscordMic), ["49-discord-ses", "50-discord-bos", "51-serit-ses", "52-serit-ses-muziksiz"].contains(&name), "{name}");
+            assert_eq!(has(Action::DiscordBack), name == "50-discord-bos", "{name}");
             assert_eq!(has(Action::CalendarDay(155_506)), name == "31-takvim", "{name}");
             assert_eq!(has(Action::IslandPage), v.island.is_some() || ["23-odak-plan", "24-odak", "30-birakma", "35-atla"].contains(&name), "{name}");
             assert_eq!((has(Action::MailConnect), has(Action::MailCopy)), (name == "42-mail", name == "43-mail-bagli"), "{name}");

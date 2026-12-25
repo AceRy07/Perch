@@ -572,12 +572,22 @@ pub enum Tab {
     Focus,
     Usage,
     Shelf,
+    Discord,
     Look,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] =
-        [Tab::Home, Tab::Search, Tab::Clips, Tab::Tools, Tab::Focus, Tab::Usage, Tab::Shelf, Tab::Look];
+    pub const ALL: [Tab; 9] = [
+        Tab::Home,
+        Tab::Search,
+        Tab::Clips,
+        Tab::Tools,
+        Tab::Focus,
+        Tab::Usage,
+        Tab::Shelf,
+        Tab::Discord,
+        Tab::Look,
+    ];
 }
 
 /// Elle seçilen oynatıcı, başka biri yeni çalmaya başlayana kadar gösterilir.
