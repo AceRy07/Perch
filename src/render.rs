@@ -10,6 +10,7 @@ use crate::discord;
 use crate::focus::Focus;
 use crate::island::Island;
 use crate::lang::{self, english, percent, t};
+use crate::settings;
 use crate::logic::*;
 use crate::notion::{Fail, Status};
 use crate::mail;
@@ -44,6 +45,11 @@ mod island;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
+    /// Özellik listesini açar veya kapatır.
+    Features,
+    FeaturePick(Feature),
+    /// Özelliği açar veya kapatır.
+    Feature(Feature),
     Toggle,
     Next,
     Prev,
@@ -354,6 +360,10 @@ pub struct View<'a> {
     pub scrolls: [usize; 5],
     pub blender_on: Option<bool>,
     pub autostart: bool,
+    /// Ayarlarda özellik listesi mi açık, hangisi anlatılıyor, yeniden açılış bekliyor mu.
+    pub features_page: bool,
+    pub feature_at: Feature,
+    pub restart: bool,
     pub sound: &'a Sound,
     pub effect: Effect,
     /// Kapağın iki rengi; şarkı değişince yavaşça geçer.
@@ -432,6 +442,8 @@ const MIX_H: f32 = 22.0;
 
 struct Fonts {
     small: IDWriteTextFormat,
+    /// Satır atlayan açıklama yazısı.
+    note: IDWriteTextFormat,
     small_right: IDWriteTextFormat,
     body: IDWriteTextFormat,
     title: IDWriteTextFormat,
@@ -1248,8 +1260,9 @@ impl Renderer {
     fn tabs(&self, v: &View, hits: &mut Vec<Hit>) {
         const CELL: f32 = 27.5;
         let y = v.shape.y + 212.0 + v.rows as f32 * ROW_H;
-        let left = 770.0 - CELL * Tab::ALL.len() as f32;
-        for (i, tab) in Tab::ALL.into_iter().enumerate() {
+        let shown: Vec<Tab> = Tab::ALL.into_iter().filter(|&tab| settings::features().shows(tab)).collect();
+        let left = 770.0 - CELL * shown.len() as f32;
+        for (i, tab) in shown.into_iter().enumerate() {
             let area = Rect::new(left + i as f32 * CELL, y + 2.0, CELL, 26.0);
             let action = Action::Tab(tab);
             let on = tab == v.tab;
@@ -2700,6 +2713,10 @@ impl Renderer {
     fn looks(&self, v: &View, hits: &mut Vec<Hit>) {
         let (x, y, f) = (30.0, v.shape.y + 14.0, v.fade);
         let look = self.look.get();
+        if v.features_page {
+            return self.features(v, hits);
+        }
+        self.pill(t("Özellikler"), Action::Features, false, Rect::new(x + 640.0, y - 4.0, 100.0, 24.0), v, hits);
         self.text(t("Tema"), &self.fonts.header, Rect::new(x, y, 200.0, 24.0), look.muted, f);
         for (i, skin) in Skin::ALL.into_iter().enumerate() {
             let r = Rect::new(x + i as f32 * 187.0, y + 30.0, 179.0, 130.0);
@@ -2752,6 +2769,41 @@ impl Renderer {
         }
         let everywhere = t("Windows bildirimlerinde de kullan");
         self.switch(everywhere, Action::SoundEverywhere, v.sound.everywhere, x + 116.0, row + 32.0, 236.0, v, hits);
+    }
+
+    /// Hangi özellik açık; seçilenin ne yaptığı, nasıl kullanıldığı, ne istediği.
+    fn features(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, f) = (30.0, v.shape.y + 14.0, v.fade);
+        let look = self.look.get();
+        let on = settings::features();
+        self.text(t("Özellikler"), &self.fonts.header, Rect::new(x, y, 200.0, 24.0), look.muted, f);
+        self.pill(t("Geri"), Action::Features, false, Rect::new(x + 670.0, y - 4.0, 70.0, 24.0), v, hits);
+        for (i, feature) in Feature::ALL.into_iter().enumerate() {
+            let row = Rect::new(x, y + 30.0 + i as f32 * 34.0, 250.0, 30.0);
+            let pick = Action::FeaturePick(feature);
+            if feature == v.feature_at || v.hover == Some(pick) {
+                self.fill(row, 8.0, if feature == v.feature_at { look.rail } else { look.faint }, f);
+            }
+            let name = Rect::new(row.x + 10.0, row.y + 6.0, 170.0, 20.0);
+            self.text(about(feature)[0], &self.fonts.body, name, if on.on(feature) { look.text } else { look.muted }, f);
+            hits.push(Hit { area: Rect { w: 180.0, ..row }, track: row, action: pick });
+            let label = if on.on(feature) { t("açık") } else { t("kapalı") };
+            let r = Rect::new(row.x + 186.0, row.y + 3.0, 58.0, 24.0);
+            self.pill(label, Action::Feature(feature), on.on(feature), r, v, hits);
+        }
+        let [name, what, how, needs] = about(v.feature_at);
+        let (x, w) = (310.0, 460.0);
+        self.text(name, &self.fonts.title, Rect::new(x, y + 28.0, w, 28.0), look.text, f);
+        let mut top = y + 60.0;
+        for (head, body, h) in [(t("Ne işe yarar"), what, 36.0), (t("Nasıl kullanılır"), how, 90.0), (t("Ne gerekir"), needs, 36.0)] {
+            self.text(head, &self.fonts.header, Rect::new(x, top, w, 18.0), self.accent(v, 0.55), f);
+            self.text(body, &self.fonts.note, Rect::new(x, top + 20.0, w, h), look.text, f);
+            top += h + 30.0;
+        }
+        if v.restart {
+            let line = Rect::new(30.0, y + 308.0, 270.0, 36.0);
+            self.text(t("Panel kapanınca bar kendini yeniden açacak."), &self.fonts.note, line, look.muted, f);
+        }
     }
 
     fn transport(&self, v: &View, t: &Track, x: f32, y: f32, hits: &mut Vec<Hit>) {
@@ -3146,6 +3198,7 @@ fn fonts(factory: &IDWriteFactory) -> Result<Fonts> {
         };
         Ok(Fonts {
             small: make(ui, normal, 12.0, left)?,
+            note: wrapped(normal, 12.0)?,
             small_right: make(ui, normal, 12.0, right)?,
             body: make(ui, normal, 13.0, left)?,
             title: make(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.0, left)?,
@@ -3160,6 +3213,60 @@ fn fonts(factory: &IDWriteFactory) -> Result<Fonts> {
             fit: vec![make(ui, semi, 18.0, left)?, wrapped(semi, 15.0)?, wrapped(semi, 12.0)?],
             fit_strip: vec![make(ui, normal, 13.0, left)?, wrapped(normal, 11.0)?, make(ui, normal, 12.0, center)?],
         })
+    }
+}
+
+/// Ad, ne işe yaradığı, nasıl kullanıldığı, ne gerektiği.
+fn about(f: Feature) -> [&'static str; 4] {
+    match f {
+        Feature::Search => [
+            t("Arama"),
+            t("Program, dosya, klasör ve Windows ayarını yazarak bulur."),
+            t("Alt + Boşluk'a bas veya büyüteç simgesine tıkla, yazmaya başla, Enter ile aç."),
+            t("Bir şey gerekmez."),
+        ],
+        Feature::Clips => [
+            t("Pano geçmişi"),
+            t("Kopyaladığın yazı ve görüntüleri saklar."),
+            t("Pano simgesine tıkla, istediğin satıra bas: kullandığın pencereye yapışır."),
+            t("Bir şey gerekmez. Kayıt yalnızca bu bilgisayarda durur."),
+        ],
+        Feature::Tools => [
+            t("Araçlar"),
+            t("Zamanlayıcı, yapılacaklar, ekran görüntüsü, ekrandan yazı okuma, renk seçme."),
+            t("Anahtar simgesine tıkla. Kapatsan da kurulu zamanlayıcı ve hatırlatmalar çalışır."),
+            t("Yazı okumak için Windows'un dil paketi."),
+        ],
+        Feature::Focus => [
+            t("Odak modu"),
+            t("Ders süresince seçtiğin program ve siteleri kapatır, sonunda rapor verir."),
+            t("Bayrak simgesine tıkla, görevi yaz, süreyi seç, başlat. Yasakları Kurallar'dan düzenle."),
+            t("Site engeli için tarayıcı eklentisi. Notion isteğe bağlı."),
+        ],
+        Feature::Usage => [
+            t("Ekran süresi"),
+            t("Hangi programda ne kadar kaldığını sayar."),
+            t("Saat simgesine tıkla; Bugün veya 7 gün seç. Kapatınca sayım durur."),
+            t("Bir şey gerekmez. Kayıt yalnızca bu bilgisayarda durur."),
+        ],
+        Feature::Shelf => [
+            t("Dosya rafı ve telefon"),
+            t("Dosyaları elinin altında tutar, telefonla alıp verir, dönüştürür."),
+            t("Dosyayı barın üstüne sürükle. Telefona: Telefona gönder, sonra telefonun kamerasıyla QR kodu okut. Açılan sayfada İndir'e bas; bilgisayara dosya yollamak için Bilgisayara dosya gönder'e bas."),
+            t("Telefon ve bilgisayar aynı Wi-Fi'da olmalı. Dönüştürmek için FFmpeg."),
+        ],
+        Feature::Discord => [
+            t("Discord"),
+            t("Ses kanalındakiler, mikrofon, kulaklık ve gelen mesajlar barda görünür."),
+            t("Konuşma simgesine tıkla, sayfadaki dört adımı bir kez yap, Bağla'ya bas."),
+            t("Discord masaüstü uygulaması ve kendi Discord uygulamanın kimliği."),
+        ],
+        Feature::Mail => [
+            t("Mail kodları"),
+            t("Maile gelen doğrulama kodunu barda gösterir, tek tıkla kopyalar."),
+            t("Pano sayfasında Mail'e tıkla, adresini ve uygulama şifreni yaz."),
+            t("IMAP açık bir mail hesabı ve uygulama şifresi."),
+        ],
     }
 }
 
@@ -3286,6 +3393,7 @@ mod tests {
             ("48-discord-izin", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("49-discord-ses", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("50-discord-bos", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("51-ozellikler", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("51-serit-ses", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
             ("52-serit-ses-muziksiz", Mode::Strip, None, &full, Theme::Purple, calm, None),
             ("53-mesaj", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
@@ -3495,7 +3603,7 @@ mod tests {
                     "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" | "36-ada" | "37-ada-gece" | "38-ada-firtina" | "39-ada-ilk" => Tab::Focus,
                     "10-raf" | "11-raf-bos" | "40-telefon" | "41-donustur" => Tab::Shelf,
                     "47-discord" | "48-discord-izin" | "49-discord-ses" | "50-discord-bos" => Tab::Discord,
-                    "12-tema" => Tab::Look,
+                    "12-tema" | "51-ozellikler" => Tab::Look,
                     _ => Tab::Home,
                 },
                 skin: match name {
@@ -3594,6 +3702,9 @@ mod tests {
                 scrolls: if name == "7-kalabalik" { [0, 0, 5, 0, 0] } else { [0; 5] },
                 blender_on: Some(true),
                 autostart: false,
+                features_page: name == "51-ozellikler",
+                feature_at: Feature::Shelf,
+                restart: name == "51-ozellikler",
                 sound: &Sound::default(),
                 effect: match name {
                     "2-serit" | "3-panel" | "13-acik" => Effect::Cover,

@@ -262,6 +262,11 @@ impl Ends {
     }
 }
 
+/// Discord kapalı: bağlanılmaz, kasadaki izin olduğu gibi kalır.
+pub fn off() -> Discord {
+    Discord(channel().0)
+}
+
 pub fn start(publish: impl Fn(News) + Send + 'static) -> Discord {
     let account = vault::read(CREDENTIAL).as_deref().and_then(Account::parse);
     launch(Ends::real(), account, publish)

@@ -142,6 +142,9 @@ pub fn fmt_secs(s: u32) -> String {
     }
 }
 
+/// Ekran süresi kapatıldıysa hiçbir şey sayılmaz.
+pub static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn start() -> Arc<Mutex<Log>> {
     let log = Log::parse(&std::fs::read_to_string(data_file(FILE)).unwrap_or_default());
     let log = Arc::new(Mutex::new(log));
@@ -158,6 +161,9 @@ pub fn start() -> Arc<Mutex<Log>> {
             round = round.wrapping_add(1);
             if round % 6 == 0 {
                 crate::recorder::check();
+            }
+            if OFF.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
             }
             let here = someone_here();
             let window = front_window();

@@ -95,6 +95,11 @@ pub const SETTINGS: [(&str, &str, &str); 24] = [
     ("Sistem hakkında", "ms-settings:about", "sistem hakkinda about bilgisayar adi ozellik"),
 ];
 
+/// Arama kapalı: dizin okunmaz, klasörler izlenmez; gönderilen her şey boşa gider.
+pub fn off() -> Sender<Cmd> {
+    channel().0
+}
+
 pub fn start(publish: impl Fn(Results) + Send + 'static) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let me = tx.clone();

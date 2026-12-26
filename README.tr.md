@@ -46,6 +46,24 @@ klasörü sil.
 Windows 11 (x64) için yapıldı. Windows 10'da da çalışacak şekilde yazıldı ama
 henüz denenmedi.
 
+## Özellikleri açıp kapatma
+
+Paneli aç, boya paletine, sonra **Özellikler**'e tıkla. Her özelliğin bir
+aç/kapa anahtarı ve ne işe yaradığını, nasıl kullanıldığını, ne gerektiğini
+anlatan kısa bir açıklaması var: arama, pano geçmişi, araçlar, odak modu, ekran
+süresi, dosya rafı ve telefon, Discord, mail kodları. Kapattığın şey bardan
+kalkar. Arama, Discord ve mail arka planda da durur (paneli kapatınca bar
+kendini yeniden açar).
+
+## Telefonla dosya alışverişi
+
+1. Dosyayı barın üstüne sürükle.
+2. **Telefona gönder**'e bas.
+3. Telefonunun kamerasını QR koda tut ve çıkan linki aç.
+4. **İndir**'e bas. Bilgisayara bir şey yollamak için **Bilgisayara dosya gönder**'e bas.
+
+İki cihaz aynı Wi-Fi'da olmalı. Windows sorarsa izin ver.
+
 ## Hangi cihazın pilini gösterir?
 
 Pilin şarjlı ya da kalem pil olması fark etmez; cihazın pil seviyesini
@@ -65,3 +83,15 @@ mailler bellekte taranır, kaydedilmez. Anahtar ve uygulama şifresi Windows
 Kimlik Bilgisi Yöneticisi'nde durur. Ayarlar, arama için dosya adları, ekran süresi, raf ve
 son açtıkların yalnızca kendi klasöründe durur.
 Bar çökerse nedenini aynı klasöre yazar (`cokme.txt`, `cokme.dmp`); hiçbir yere göndermez.
+
+## Klasörler
+
+| Klasör | İçinde ne var |
+|---|---|
+| `src/` | uygulamanın kendisi, Rust ile |
+| `tarayici/` | odakta siteleri engelleyen tarayıcı eklentisi |
+| `telefon/` | telefonunda açılan sayfa |
+| `blender/` | render ilerlemesini bildiren betik |
+| `testler/` | deneme yardımcıları |
+| `docs/` | bu sayfanın resimleri |
+

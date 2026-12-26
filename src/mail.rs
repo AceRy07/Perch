@@ -115,6 +115,11 @@ impl Account {
     }
 }
 
+/// Mail kapalı: posta kutusuna bağlanılmaz, kayıtlı hesap olduğu gibi kalır.
+pub fn off() -> Mail {
+    Mail(channel().0)
+}
+
 pub fn start(publish: impl Fn(News) + Send + 'static) -> Mail {
     let (tx, rx) = channel();
     let out = Mail(tx.clone());

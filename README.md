@@ -49,6 +49,24 @@ Right-click the bar to start it with Windows or to quit. To remove it, turn off
 Made for Windows 11 on x64. It is written to run on Windows 10 as well, but
 that has not been tried yet: please [tell us](../../issues) how it goes.
 
+## Turn things on and off
+
+Open the panel, click the paint palette, then **Features**. Each feature has an
+on/off switch with a short note on what it does, how to use it and what it
+needs: search, clipboard history, tools, focus mode, screen time, file shelf and
+phone, Discord, mail codes. What you turn off disappears from the bar. Search,
+Discord and mail also stop working in the background (the bar restarts itself
+when you close the panel).
+
+## Send files to and from your phone
+
+1. Drag a file onto the bar.
+2. Press **Send to phone**.
+3. Point your phone's camera at the QR code and open the link.
+4. Tap **Download**. To send something back, tap **Send a file to the computer**.
+
+Both devices must be on the same Wi-Fi. Allow it if Windows asks.
+
 ## Which batteries can it show?
 
 It does not matter if the battery is rechargeable or not, only whether the
@@ -100,6 +118,17 @@ cargo build --release
 
 `target\release\pcbar.exe` is the app. The code comments are in Turkish. The
 words on screen are in [`src/lang.rs`](src/lang.rs).
+
+## Folders
+
+| Folder | What is in it |
+|---|---|
+| `src/` | the app, written in Rust |
+| `tarayici/` | the browser extension that blocks sites during focus |
+| `telefon/` | the page your phone opens |
+| `blender/` | the script that reports render progress |
+| `testler/` | test helpers |
+| `docs/` | pictures for this page |
 
 ## Thanks
 

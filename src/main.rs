@@ -130,6 +130,7 @@ const LEAVE_TICKS: u32 = 5;
 const ANIM_SECS: f32 = 0.18;
 const HOTKEY_ESC: i32 = 1;
 const HOTKEY_SEARCH: i32 = 2;
+const WM_AGAIN: u32 = WM_APP + 40;
 /// Tıklama ile sürüklemeyi ayıran mesafe.
 const DRAG_FROM: f32 = 7.0;
 /// Oynatıcı değiştirmek için gereken kaydırma.
@@ -251,6 +252,10 @@ struct App {
     scrolls: [usize; 5],
     blender_on: Option<bool>,
     autostart: bool,
+    /// Açılışta hangi özellikler açıktı.
+    started: Features,
+    features_page: bool,
+    feature_at: Feature,
     sound: sound::Sound,
     ticks: u32,
     /// Dalga için çizilen kare sayısı.
@@ -435,6 +440,9 @@ impl App {
             scrolls: self.scrolls,
             blender_on: self.blender_on,
             autostart: self.autostart,
+            features_page: self.features_page,
+            feature_at: self.feature_at,
+            restart: settings::features().needs_restart(self.started),
             sound: &self.sound,
             batteries: &self.batteries,
             tab: self.tab,
@@ -605,6 +613,12 @@ impl App {
             self.close_pages();
             self.tab = Tab::Home;
         }
+        // Panel kapanırken: ayar değiştiyse bar kendini yeniden açar.
+        if mode == Mode::Line && settings::features().needs_restart(self.started) {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_AGAIN, WPARAM(0), LPARAM(0));
+            }
+        }
         self.carry = None;
         self.swipe = 0.0;
         self.mode = mode;
@@ -625,6 +639,9 @@ impl App {
     }
 
     fn set_tab(&mut self, tab: Tab) {
+        if !settings::features().shows(tab) {
+            return;
+        }
         if self.mode != Mode::Panel {
             self.go(Mode::Panel);
         }
@@ -747,6 +764,9 @@ impl App {
     }
 
     fn on_clipboard(&mut self) {
+        if !settings::features().on(Feature::Clips) {
+            return;
+        }
         recorder::step("pano-oku");
         match clip::read(self.hwnd) {
             Some(Raw::Ready(data)) => {
@@ -879,6 +899,7 @@ impl App {
         self.report_day = None;
         self.calendar_open = false;
         self.island_open = false;
+        self.features_page = false;
         // Telefon aktarımı panel kapansa da sürer, yalnızca sayfadan çıkılır.
         self.shelf_page = ShelfPage::Files;
         self.close_form();
@@ -1299,7 +1320,9 @@ impl App {
     fn check_plans(&mut self) {
         let now = blender::now();
         self.show_ask();
-        if let Some(event) = self.focus.tick(now) {
+        // Odak kapalıyken planlanmış ders de başlamaz; süren ders sonuna kadar gider.
+        let lessons = settings::features().on(Feature::Focus) || self.focus.on();
+        if lessons && let Some(event) = self.focus.tick(now) {
             self.sound.play();
             self.on_focus(Some(event));
         }
@@ -1527,6 +1550,9 @@ impl App {
     }
 
     fn on_drop(&mut self, e: shelf::Event) {
+        if !settings::features().on(Feature::Shelf) {
+            return;
+        }
         match e {
             shelf::Event::Over => {
                 self.drop_over = true;
@@ -2094,6 +2120,27 @@ impl App {
                 settings::save(self.theme, self.skin, self.effect);
                 let _ = self.system_tx.send(system::Cmd::Refresh);
             }
+            Action::Features => self.features_page = !self.features_page,
+            Action::FeaturePick(f) => self.feature_at = f,
+            Action::Feature(f) => {
+                // Ders sürerken odağı kapatmak kuralları delmek olurdu.
+                if f == Feature::Focus && self.focus.on() {
+                    self.tell(lang::t("Ders sürerken odak kapatılamaz").into());
+                    return;
+                }
+                self.feature_at = f;
+                let now = settings::features().flipped(f);
+                settings::set_features(now);
+                settings::save(self.theme, self.skin, self.effect);
+                match f {
+                    Feature::Usage => usage::OFF.store(!now.on(f), std::sync::atomic::Ordering::Relaxed),
+                    Feature::Search if !now.on(f) => unsafe {
+                        let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_SEARCH);
+                        self.hotkey = false;
+                    },
+                    _ => {}
+                }
+            }
             Action::BlenderTrack => {
                 blender::install(self.blender_on != Some(true));
                 self.blender_on = blender::available().then(blender::installed);
@@ -2381,7 +2428,7 @@ fn drag_out(hwnd: HWND, i: usize) {
 /// Kaydeder ve hemen çıkar. Müzik, ses ve disk işleri o sırada başka iş
 /// parçacıklarında sürer; parçaları sırayla sökmeye çalışmak onların altından
 /// belleği çeker ve program çökerdi. Kalanı Windows temizler.
-fn quit(hwnd: HWND, restore: bool) -> ! {
+fn quit(hwnd: HWND, restore: bool, code: u32) -> ! {
     with_app(|a| {
         let _ = usage::save(&a.usage.lock().unwrap());
         a.focus.save_session();
@@ -2395,7 +2442,7 @@ fn quit(hwnd: HWND, restore: bool) -> ! {
     }
     unsafe {
         let _ = RevokeDragDrop(hwnd);
-        let _ = TerminateProcess(GetCurrentProcess(), 0);
+        let _ = TerminateProcess(GetCurrentProcess(), code);
     }
     std::process::abort()
 }
@@ -2577,10 +2624,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }),
         WM_DISPLAYCHANGE | WM_DPICHANGED => with_app(|a| a.place()),
         WM_DESTROY => {
-            quit(hwnd, true)
+            quit(hwnd, true, 0)
         }
+        // Arka plan işi olan bir özellik açıldı ya da kapandı.
+        WM_AGAIN => quit(hwnd, true, keeper::AGAIN),
         // Bilgisayar kapanıyor: son dakikaların ekran süresi kaybolmasın.
-        WM_ENDSESSION if wp.0 != 0 => quit(hwnd, false),
+        WM_ENDSESSION if wp.0 != 0 => quit(hwnd, false, 0),
         _ => None,
     };
     match handled {
@@ -2628,6 +2677,10 @@ fn main() -> Result<()> {
             CreateWindowExW(style, class, w!("PCBar"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None)?;
 
         let shared = Arc::new(Mutex::new(Media::default()));
+        // Hangi arka plan işlerinin başlayacağını ayarlar söyler.
+        let (theme, skin, effect) = settings::load();
+        let started = settings::features();
+        usage::OFF.store(!started.on(Feature::Usage), std::sync::atomic::Ordering::Relaxed);
         let (slot, target) = (shared.clone(), hwnd.0 as isize);
         let media = media::start(move |track| {
             *slot.lock().unwrap() = track;
@@ -2643,10 +2696,11 @@ fn main() -> Result<()> {
 
         let results_shared = Arc::new(Mutex::new(Results::default()));
         let slot = results_shared.clone();
-        let search_tx = search::start(move |results| {
+        let found = move |results| {
             *slot.lock().unwrap() = results;
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_SEARCH, WPARAM(0), LPARAM(0));
-        });
+        };
+        let search_tx = if started.on(Feature::Search) { search::start(found) } else { search::off() };
 
         let render_shared = Arc::new(Mutex::new(Vec::new()));
         let slot = render_shared.clone();
@@ -2664,17 +2718,19 @@ fn main() -> Result<()> {
 
         let mail_news = Arc::new(Mutex::new(Vec::new()));
         let slot = mail_news.clone();
-        let mail = mail::start(move |news| {
+        let heard = move |news| {
             slot.lock().unwrap().push(news);
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_MAIL, WPARAM(0), LPARAM(0));
-        });
+        };
+        let mail = if started.on(Feature::Mail) { mail::start(heard) } else { mail::off() };
 
         let discord_news = Arc::new(Mutex::new(Vec::new()));
         let slot = discord_news.clone();
-        let discord = discord::start(move |news| {
+        let told = move |news| {
             slot.lock().unwrap().push(news);
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_DISCORD, WPARAM(0), LPARAM(0));
-        });
+        };
+        let discord = if started.on(Feature::Discord) { discord::start(told) } else { discord::off() };
 
         let shelf_news = Arc::new(Mutex::new(Vec::new()));
         let slot = shelf_news.clone();
@@ -2698,9 +2754,9 @@ fn main() -> Result<()> {
         });
 
         let (monitor, mon_rect, scale) = primary_monitor();
-        let (theme, skin, effect) = settings::load();
         let spotify = RegGetValueW(HKEY_CLASSES_ROOT, w!("spotify"), None, RRF_RT_ANY, None, None, None);
-        let search_key = RegisterHotKey(Some(hwnd), HOTKEY_SEARCH, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32);
+        let search_key = started.on(Feature::Search)
+            && RegisterHotKey(Some(hwnd), HOTKEY_SEARCH, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok();
         let mut app = App {
             hwnd,
             renderer: Renderer::new(scale)?,
@@ -2757,7 +2813,10 @@ fn main() -> Result<()> {
             search_tx,
             selected: 0,
             scroll: 0,
-            hotkey: search_key.is_ok(),
+            hotkey: search_key,
+            started,
+            features_page: false,
+            feature_at: Feature::Search,
             back_to: HWND::default(),
             usage: usage::start(),
             week: false,

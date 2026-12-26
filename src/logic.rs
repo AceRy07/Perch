@@ -590,6 +590,97 @@ impl Tab {
     ];
 }
 
+/// Kullanıcının kapatabildiği özellikler.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Feature {
+    Search,
+    Clips,
+    Tools,
+    Focus,
+    Usage,
+    Shelf,
+    Discord,
+    Mail,
+}
+
+impl Feature {
+    pub const ALL: [Feature; 8] = [
+        Feature::Search,
+        Feature::Clips,
+        Feature::Tools,
+        Feature::Focus,
+        Feature::Usage,
+        Feature::Shelf,
+        Feature::Discord,
+        Feature::Mail,
+    ];
+
+    /// Ayar dosyasındaki adı.
+    pub fn name(self) -> &'static str {
+        match self {
+            Feature::Search => "arama",
+            Feature::Clips => "pano",
+            Feature::Tools => "araclar",
+            Feature::Focus => "odak",
+            Feature::Usage => "sure",
+            Feature::Shelf => "raf",
+            Feature::Discord => "discord",
+            Feature::Mail => "mail",
+        }
+    }
+
+    /// Arkada kendi işi olan özellik; değişince bar yeniden açılır.
+    pub fn runs_behind(self) -> bool {
+        matches!(self, Feature::Search | Feature::Discord | Feature::Mail)
+    }
+}
+
+/// Kapatılmış özellikler. Başta hepsi açıktır, sonradan eklenenler de öyle gelir.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Features(pub u16);
+
+impl Features {
+    pub fn on(self, f: Feature) -> bool {
+        self.0 & (1 << f as u16) == 0
+    }
+
+    pub fn flipped(self, f: Feature) -> Features {
+        Features(self.0 ^ (1 << f as u16))
+    }
+
+    /// `kapali=pano,discord` satırı.
+    pub fn parse(text: &str) -> Features {
+        let line = text.lines().find_map(|l| l.trim().strip_prefix("kapali=")).unwrap_or_default();
+        let off = line.split(',').filter_map(|n| Feature::ALL.into_iter().find(|f| f.name() == n.trim()));
+        off.fold(Features::default(), |all, f| if all.on(f) { all.flipped(f) } else { all })
+    }
+
+    pub fn line(self) -> String {
+        let off: Vec<_> = Feature::ALL.into_iter().filter(|&f| !self.on(f)).map(Feature::name).collect();
+        format!("kapali={}", off.join(","))
+    }
+
+    /// Alt satırda bu sayfanın simgesi durur mu?
+    pub fn shows(self, tab: Tab) -> bool {
+        let needs = match tab {
+            Tab::Home | Tab::Look => return true,
+            Tab::Search => Feature::Search,
+            Tab::Clips => Feature::Clips,
+            Tab::Tools => Feature::Tools,
+            Tab::Focus => Feature::Focus,
+            Tab::Usage => Feature::Usage,
+            Tab::Shelf => Feature::Shelf,
+            Tab::Discord => Feature::Discord,
+        };
+        self.on(needs)
+    }
+
+    /// Açılışta başlatılanlardan farklı bir arka plan işi istendi mi?
+    pub fn needs_restart(self, started: Features) -> bool {
+        Feature::ALL.into_iter().any(|f| f.runs_behind() && self.on(f) != started.on(f))
+    }
+}
+
 /// Elle seçilen oynatıcı, başka biri yeni çalmaya başlayana kadar gösterilir.
 pub fn keep_pin(pin: &str, before: &[(String, bool)], now: &[(String, bool)]) -> bool {
     let was_playing = |id: &str| before.iter().any(|b| b.0 == id && b.1);
@@ -631,6 +722,16 @@ pub fn is_fullscreen(win: [i32; 4], mon: [i32; 4], style: u32, class: &str) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn features_start_open_and_survive_saving() {
+        assert!(Features::parse("renk=mavi").on(Feature::Discord));
+        let off = Features::default().flipped(Feature::Clips).flipped(Feature::Mail);
+        assert_eq!(Features::parse(&off.line()), off);
+        assert_eq!(Features::parse("kapali=pano, pano ,bilinmeyen,mail"), off);
+        assert!(!off.shows(Tab::Clips) && off.shows(Tab::Home) && off.shows(Tab::Look));
+        assert!(off.needs_restart(Features::default()) && !off.flipped(Feature::Mail).needs_restart(Features::default()));
+    }
 
     #[test]
     fn time_format() {

@@ -1,9 +1,20 @@
 //! Kalıcı ayarlar: uygulamanın yanındaki `ayarlar.txt`.
 
 use crate::lang;
-use crate::logic::{Effect, Skin, Theme, parse_effect, parse_skin, parse_theme};
+use crate::logic::{Effect, Features, Skin, Theme, parse_effect, parse_skin, parse_theme};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU16, Ordering};
+
+static OFF: AtomicU16 = AtomicU16::new(0);
+
+pub fn features() -> Features {
+    Features(OFF.load(Ordering::Relaxed))
+}
+
+pub fn set_features(f: Features) {
+    OFF.store(f.0, Ordering::Relaxed);
+}
 
 /// Bütün kayıtlar uygulamanın yanında durur. Oraya yazılamıyorsa (örneğin
 /// Program Files) kullanıcının kendi uygulama klasöründe.
@@ -33,12 +44,13 @@ pub fn load() -> (Theme, Skin, Effect) {
         Some(l) => l.trim() == "en",
         None => !lang::windows_is_turkish(),
     });
+    set_features(Features::parse(&text));
     (parse_theme(&text), parse_skin(&text), parse_effect(&text))
 }
 
 /// Yazılamazsa seçim yalnızca bu oturumda geçerli olur.
 pub fn save(theme: Theme, skin: Skin, effect: Effect) {
     let lang = if lang::english() { "en" } else { "tr" };
-    let text = format!("renk={}\ntema={}\narka={}\ndil={lang}\n", theme.name(), skin.name(), effect.name());
+    let text = format!("renk={}\ntema={}\narka={}\ndil={lang}\n{}\n", theme.name(), skin.name(), effect.name(), features().line());
     let _ = std::fs::write(data_file("ayarlar.txt"), text);
 }

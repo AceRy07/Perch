@@ -7,6 +7,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub const BAR: &str = "--bar";
+/// Bar bu kodla kapanırsa bir ayar değişmiştir, hemen yeniden açılır.
+pub const AGAIN: u32 = 42;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Bu süre içinde üçüncü kez çökerse ısrar etmez.
 const WINDOW: Duration = Duration::from_secs(300);
@@ -33,6 +35,9 @@ pub fn run() {
             b.watch(&child);
         }
         let Ok(status) = child.wait() else { return };
+        if status.code() == Some(AGAIN as i32) {
+            continue;
+        }
         if !crashed(status.code()) {
             return;
         }
