@@ -346,7 +346,7 @@ fn lan_address() -> Option<Ipv4Addr> {
 }
 
 fn inbox() -> PathBuf {
-    downloads().join("PCBar")
+    downloads().join("Perch")
 }
 
 pub fn downloads() -> PathBuf {
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn sends_and_receives_files() {
-        let dir = std::env::temp_dir().join(format!("pcbar-telefon-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("perch-telefon-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let data: Vec<u8> = (0..700_000u32).map(|i| (i * 7 % 251) as u8).collect();
         let file = dir.join("Çizim <1>.bin".replace(['<', '>'], ""));

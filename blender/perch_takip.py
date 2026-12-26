@@ -1,6 +1,6 @@
-"""PCBar render takibi.
+"""Perch render takibi.
 
-Render'ın durumunu PCBar'ın klasöründeki küçük bir dosyaya yazar; PCBar onu
+Render'ın durumunu Perch'in klasöründeki küçük bir dosyaya yazar; Perch onu
 okuyup ilerlemeyi gösterir. Sahneye ve ayarlara dokunmaz, hata olursa sessizce
 vazgeçer. Kaldırmak için bu dosyayı silmek yeterli.
 """
@@ -13,7 +13,7 @@ import time
 import bpy
 from bpy.app.handlers import persistent
 
-# PCBar kurarken kendi klasörünü yazar.
+# Perch kurarken kendi klasörünü yazar.
 FOLDER = "{KLASOR}"
 EVERY = 0.5
 

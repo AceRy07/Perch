@@ -25,7 +25,7 @@ const BASE: &str = "https://api.notion.com/v1/";
 const VERSION: &str = "2025-09-03";
 const CONFIG: &str = "notion.txt";
 const SENT: &str = "notion-gonderilen.txt";
-const CREDENTIAL: &str = "PCBar/Notion";
+const CREDENTIAL: &str = "Perch/Notion";
 /// İnternet yoksa bu aralıkla yeniden denenir.
 const RETRY: Duration = Duration::from_secs(60);
 
@@ -530,7 +530,7 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let file = |k: &str| std::env::temp_dir().join(format!("pcbar-notion-{name}-{k}-{}", std::process::id()));
+        let file = |k: &str| std::env::temp_dir().join(format!("perch-notion-{name}-{k}-{}", std::process::id()));
         let _ = (std::fs::remove_file(file("a")), std::fs::remove_file(file("b")));
         Link::load(base, file("a"), file("b"))
     }
@@ -615,7 +615,7 @@ mod tests {
 
     #[test]
     fn key_lives_in_windows_credentials() {
-        let target = format!("PCBar/test-{}", std::process::id());
+        let target = format!("Perch/test-{}", std::process::id());
         assert!(vault::write(&target, KEY));
         assert_eq!(vault::read(&target).as_deref(), Some(KEY));
         vault::delete(&target);

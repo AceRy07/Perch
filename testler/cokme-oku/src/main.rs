@@ -1,5 +1,5 @@
 //! Çökme dökümündeki çağrı yığınını yazar.
-//! cargo run -- <cokme.dmp> <pcbar.pdb dosyasının klasörü>
+//! cargo run -- <cokme.dmp> <perch.pdb dosyasının klasörü>
 //! Bilgiler o sürümle birlikte derlenen pdb dosyasından okunur, internete çıkılmaz.
 
 use windows::Win32::System::Diagnostics::Debug::Extensions::*;

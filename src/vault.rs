@@ -17,7 +17,20 @@ pub fn write(target: &str, secret: &str) -> bool {
     unsafe { CredWriteW(&c, 0).is_ok() }
 }
 
+/// Uygulamanın adı eskiden PCBar'dı; o adla saklanan bir sır yeni ada taşınır.
 pub fn read(target: &str) -> Option<String> {
+    if let Some(secret) = read_exact(target) {
+        return Some(secret);
+    }
+    let old = format!("PCBar/{}", target.strip_prefix("Perch/")?);
+    let secret = read_exact(&old)?;
+    if write(target, &secret) {
+        delete(&old);
+    }
+    Some(secret)
+}
+
+fn read_exact(target: &str) -> Option<String> {
     unsafe {
         let mut p = std::ptr::null_mut();
         CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, None, &mut p).ok()?;

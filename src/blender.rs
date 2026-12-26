@@ -1,4 +1,4 @@
-//! Blender render takibi. Blender'daki küçük betik (blender/pcbar_takip.py)
+//! Blender render takibi. Blender'daki küçük betik (blender/perch_takip.py)
 //! durumunu dosyaya yazar, burada okunur.
 
 use crate::lang::{percent, t};
@@ -236,8 +236,8 @@ impl Tracker {
     }
 }
 
-const SCRIPT: &str = include_str!("../blender/pcbar_takip.py");
-const SCRIPT_NAME: &str = "pcbar_takip.py";
+const SCRIPT: &str = include_str!("../blender/perch_takip.py");
+const SCRIPT_NAME: &str = "perch_takip.py";
 
 /// Bu kullanıcının Blender sürümlerinin açılışta betik yüklediği klasörler.
 fn startup_folders() -> Vec<std::path::PathBuf> {
@@ -278,8 +278,15 @@ pub fn install(on: bool) {
     }
 }
 
-/// PCBar taşındıysa veya güncellendiyse kurulu betiği yeniler.
+/// Perch taşındıysa veya güncellendiyse kurulu betiği yeniler.
 fn refresh_script() {
+    // Eski adıyla (PCBar) kurulmuş betik yenisiyle değiştirilir.
+    for folder in startup_folders() {
+        let old = folder.join("pcbar_takip.py");
+        if old.exists() && std::fs::write(folder.join(SCRIPT_NAME), script()).is_ok() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
     for file in startup_folders().into_iter().map(|f| f.join(SCRIPT_NAME)) {
         if std::fs::read_to_string(&file).is_ok_and(|now| now != script()) {
             let _ = std::fs::write(file, script());

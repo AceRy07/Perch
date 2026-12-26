@@ -1,4 +1,4 @@
-// PCBar'ın durumunu okur. PCBar bu klasöre küçük bir dosya yazar; eklenti
+// Perch'in durumunu okur. Perch bu klasöre küçük bir dosya yazar; eklenti
 // hiçbir yere bağlanmaz ve gezdiğin sayfaları kaydetmez.
 
 const FREE = { on: false };
@@ -7,7 +7,7 @@ async function state() {
   try {
     const url = chrome.runtime.getURL("durum.json") + "?" + Date.now();
     const s = await (await fetch(url, { cache: "no-store" })).json();
-    // PCBar beklenmedik şekilde kapandıysa yasak sonsuza dek sürmesin.
+    // Perch beklenmedik şekilde kapandıysa yasak sonsuza dek sürmesin.
     return s.on && Date.now() / 1000 < s.end + 60 ? s : FREE;
   } catch {
     return FREE;

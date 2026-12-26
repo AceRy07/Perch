@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::*;
 use windows::core::{BOOL, HSTRING};
 
 /// Bekçinin verdiği ad; bar ortak belleği bununla bulur.
-pub const NAME: &str = "PCBAR_KUTU";
+pub const NAME: &str = "PERCH_KUTU";
 const HEAP: u32 = 0xC000_0374;
 const DUMP: &str = "cokme.dmp";
 const KEPT: usize = 48;
@@ -71,7 +71,7 @@ pub fn step(name: &'static str) {
 
 /// Adlar: ortak bellek, "hata var" ve "kaydettim".
 fn names(id: &str) -> [HSTRING; 3] {
-    ["Bellek", "Hata", "Tamam"].map(|k| HSTRING::from(format!("Local\\PCBar.{id}.{k}")))
+    ["Bellek", "Hata", "Tamam"].map(|k| HSTRING::from(format!("Local\\Perch.{id}.{k}")))
 }
 
 /// Barın içinde, en başta çağrılır.
@@ -231,10 +231,10 @@ pub fn note(text: &str) {
     }
 }
 
-/// Yalnızca deneme derlemesinde: `PCBAR_BOZ` verilirse belleği bilerek bozar.
+/// Yalnızca deneme derlemesinde: `PERCH_BOZ` verilirse belleği bilerek bozar.
 #[cfg(debug_assertions)]
 pub fn break_on_purpose() {
-    let Ok(how) = std::env::var("PCBAR_BOZ") else { return };
+    let Ok(how) = std::env::var("PERCH_BOZ") else { return };
     std::thread::spawn(move || unsafe {
         std::thread::sleep(Duration::from_secs(4));
         step("boz");

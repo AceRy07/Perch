@@ -1,10 +1,14 @@
 <div align="center">
 
-# PCBar
+# Perch
 
 **Ekranının üstünde ince bir çizgi. Üstüne gel, müziğin çıksın. Tıkla, gerisi açılsın.**
 
 [English](README.md) · [İndir](../../releases/latest) · [MIT lisansı](LICENSE)
+
+![build](https://github.com/AceRy07/Perch/actions/workflows/build.yml/badge.svg)
+![Windows 11](https://img.shields.io/badge/Windows-11-0078D4)
+![Rust](https://img.shields.io/badge/Rust-orange)
 
 ![Panel](docs/panel-tr.png)
 
@@ -12,6 +16,17 @@
 
 Rust ile yazılmış tek bir küçük `.exe`. Kurulum yok, hesap yok. Çizgi
 halindeyken ölçülebilir bir işlemci yükü yok.
+
+## Yakından bak
+
+|  |  |
+|:---:|:---:|
+| ![Özellikler](docs/features-tr.png) | ![Odak modu](docs/focus-tr.png) |
+| **Özellikler**<br>Yalnızca kullandığını aç. | **Odak modu**<br>Plan, sayaç ve daha az dikkat dağıtıcı. |
+| ![Telefona gönder](docs/phone-tr.png) | ![Discord](docs/discord-tr.png) |
+| **Telefona gönder**<br>Kodu okut, dosyanı al. | **Discord**<br>Ses kanalı, mikrofon ve mesajlar. |
+| ![Araçlar](docs/tools-tr.png) | ![Ana sayfa](docs/panel-tr.png) |
+| **Araçlar**<br>Zamanlayıcı, yapılacaklar, ekran yakalama. | **Ana sayfa**<br>Müzik, ses, uygulamalar ve masaüstleri. |
 
 ## Neler yapar
 
@@ -35,7 +50,7 @@ halindeyken ölçülebilir bir işlemci yükü yok.
 
 ## Kurulum
 
-1. [Son sürümden](../../releases/latest) `PCBar.exe` dosyasını indir.
+1. [Son sürümden](../../releases/latest) `Perch.exe` dosyasını indir.
 2. Kendine ait bir klasöre koy. Ayarlarını yanında tutar.
 3. Aç. İmzalı olmadığı için Windows uyarabilir: **Ek bilgi**, sonra **Yine de çalıştır**.
 
@@ -74,7 +89,7 @@ cihazları hiçbir uygulama gösteremez.
 
 ## Gizlilik
 
-PCBar internete üç şey için, onlar da sen bağlarsan çıkar: biten derslerini
+Perch internete üç şey için, onlar da sen bağlarsan çıkar: biten derslerini
 kendi Notion'una yazmak, gelen kutunda doğrulama kodu beklemek ve Discord'dan izin
 almak. İzinden sonra yalnızca bilgisayarındaki Discord uygulamasıyla konuşur,
 mesajlar bellekte durur, kaydedilmez. Posta kutusu

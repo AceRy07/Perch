@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn survives_disk_and_rejects_broken_files() {
-        let file = std::env::temp_dir().join(format!("pcbar-dizin-{}.bin", std::process::id()));
+        let file = std::env::temp_dir().join(format!("perch-dizin-{}.bin", std::process::id()));
         sample().save(&file).unwrap();
         let back = Index::load(&file).unwrap();
         assert_eq!(back.path(2), r"C:\Belgeler\Çizim Planı.pdf");
@@ -462,13 +462,13 @@ mod tests {
         let i = build(&drives());
         println!("{:?}: {} kayıt, {:.1} sn", drives(), i.len(), t.elapsed().as_secs_f32());
         println!("bellek {:.1} MB", (i.names.len() + i.len() * 8) as f32 / 1048576.0);
-        let file = std::env::temp_dir().join("pcbar-dizin-olcum.bin");
+        let file = std::env::temp_dir().join("perch-dizin-olcum.bin");
         i.save(&file).unwrap();
         let t = Instant::now();
         let i = Index::load(&file).unwrap();
         println!("dosyadan okuma {:?}", t.elapsed());
         std::fs::remove_file(&file).unwrap();
-        for q in ["bl", "ble", "blend", "pcbar", "main rs", "fotoğraf", "zzzqqq"] {
+        for q in ["bl", "ble", "blend", "perch", "main rs", "fotoğraf", "zzzqqq"] {
             let t = Instant::now();
             let (found, total) = i.search(q, 40);
             println!("'{q}': {total} sonuç, {:?}, ilk: {:?}", t.elapsed(), found.first().map(|f| f.score));

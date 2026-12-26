@@ -1,4 +1,4 @@
-//! PCBar: ekranın üst ortasında duran ince çizgi. Üstüne gelince şerit,
+//! Perch: ekranın üst ortasında duran ince çizgi. Üstüne gelince şerit,
 //! tıklayınca panel olur.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -2382,7 +2382,7 @@ fn save_capture(px: &[u8], w: u32, h: u32) -> Option<(Data, String)> {
     let folder = settings::data_file("ekran");
     std::fs::create_dir_all(&folder).ok()?;
     let name = format!(
-        "PCBar {}-{:02}-{:02} {:02}.{:02}.{:02}.png",
+        "Perch {}-{:02}-{:02} {:02}.{:02}.{:02}.png",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
     let path = folder.join(name);
@@ -2447,6 +2447,17 @@ fn quit(hwnd: HWND, restore: bool, code: u32) -> ! {
     std::process::abort()
 }
 
+/// Eski adıyla (PCBar) açılışa eklenmişse kaydı yeni ada taşır.
+fn carry_autostart() {
+    let run = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, run, w!("PCBar"), RRF_RT_ANY, None, None, None) == ERROR_SUCCESS {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, run, w!("PCBar"));
+            start_with_windows(true);
+        }
+    }
+}
+
 /// Kendini Windows'la birlikte açılanlara ekler veya çıkarır.
 fn start_with_windows(on: bool) {
     let run = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -2455,16 +2466,16 @@ fn start_with_windows(on: bool) {
             let Ok(exe) = std::env::current_exe() else { return };
             let line = windows::core::HSTRING::from(format!("\"{}\"", exe.display()));
             let bytes = (line.len() as u32 + 1) * 2;
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, run, w!("PCBar"), REG_SZ.0, Some(line.as_ptr().cast()), bytes);
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, run, w!("Perch"), REG_SZ.0, Some(line.as_ptr().cast()), bytes);
         } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, run, w!("PCBar"));
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, run, w!("Perch"));
         }
     }
 }
 
 fn starts_with_windows() -> bool {
     let run = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, run, w!("PCBar"), RRF_RT_ANY, None, None, None) == ERROR_SUCCESS }
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, run, w!("Perch"), RRF_RT_ANY, None, None, None) == ERROR_SUCCESS }
 }
 
 fn show_menu(hwnd: HWND) {
@@ -2473,7 +2484,7 @@ fn show_menu(hwnd: HWND) {
         let auto = starts_with_windows();
         let check = if auto { MF_STRING | MF_CHECKED } else { MF_STRING };
         let _ = AppendMenuW(menu, check, MENU_AUTOSTART, &HSTRING::from(lang::t("Windows açılınca başlat")));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, &HSTRING::from(lang::t("PCBar'ı kapat")));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, &HSTRING::from(lang::t("Perch'i kapat")));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(hwnd);
@@ -2655,14 +2666,14 @@ fn main() -> Result<()> {
     #[cfg(debug_assertions)]
     recorder::break_on_purpose();
     unsafe {
-        let _instance = CreateMutexW(None, true, w!("PCBar.TekKopya"))?;
+        let _instance = CreateMutexW(None, true, w!("Perch.TekKopya"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None)?;
 
-        let class = w!("PCBar");
+        let class = w!("Perch");
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         RegisterClassExW(&WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -2674,7 +2685,7 @@ fn main() -> Result<()> {
         });
         let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let hwnd =
-            CreateWindowExW(style, class, w!("PCBar"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None)?;
+            CreateWindowExW(style, class, w!("Perch"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None)?;
 
         let shared = Arc::new(Mutex::new(Media::default()));
         // Hangi arka plan işlerinin başlayacağını ayarlar söyler.
@@ -2891,6 +2902,7 @@ fn main() -> Result<()> {
         app.read_paper();
         app.place();
         APP.with(|a| *a.borrow_mut() = Some(app));
+        carry_autostart();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let target: IDropTarget = shelf::Target { on: |e| { with_app(|a| a.on_drop(e)); } }.into();
         RegisterDragDrop(hwnd, &target)?;

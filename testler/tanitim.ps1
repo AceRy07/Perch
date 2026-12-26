@@ -11,9 +11,12 @@ function Resim($cikti, $w, $h, $parcalar) {
   $g.Dispose(); $b.Save("$kok\docs\$cikti"); $b.Dispose()
 }
 foreach ($dil in 'en', 'tr') {
-  $env:PCBAR_DIL = $dil; cmd /c "cargo test renders_every_mode 2>&1" | Select-String 'test result'
+  $env:PERCH_DIL = $dil; cmd /c "cargo test renders_every_mode 2>&1" | Select-String 'test result'
   $ek = if ($dil -eq 'tr') { '-tr' } else { '' }
   Resim "panel$ek.png" 1600 840 @(, @('3-panel', 0, 0, 1600, 840, 0, 1600, 840))
+  foreach ($r in @(@('features', '51-ozellikler'), @('phone', '40-telefon'), @('discord', '49-discord-ses'), @('focus', '24-odak'), @('tools', '21-araclar'))) {
+    Resim "$($r[0])$ek.png" 1600 840 @(, @($r[1], 0, 0, 1600, 840, 0, 1600, 840))
+  }
   if ($dil -eq 'en') {
     Resim 'strip.png' 1100 100 @(, @('2-serit', 0, 0, 1100, 100, 250, 1100, 100))
     Resim 'looks.png' 1610 1270 @(@('17-render', 0, 0, 800, 420, 0, 1600, 840), @('14-duvar', 810, 0, 800, 420, 0, 1600, 840), @('13-acik', 0, 425, 800, 420, 0, 1600, 840), @('8-ara', 810, 425, 800, 420, 0, 1600, 840), @('9-sure', 0, 850, 800, 420, 0, 1600, 840), @('12-tema', 810, 850, 800, 420, 0, 1600, 840))

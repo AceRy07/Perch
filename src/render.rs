@@ -1442,7 +1442,7 @@ impl Renderer {
         let about = t("Ses kanalındakiler, mikrofon, kulaklık ve gelen mesajlar barda görünür.");
         self.text(about, &self.fonts.body, Rect::new(x, y + 30.0, w, 24.0), look.text, f);
         let steps = [
-            t("1. Discord sayfasını aç, \"New Application\" ile PCBar adında bir uygulama oluştur."),
+            t("1. Discord sayfasını aç, \"New Application\" ile Perch adında bir uygulama oluştur."),
             t("2. \"OAuth2\" sayfasında \"Redirects\" bölümüne http://127.0.0.1 ekle ve kaydet."),
             t("3. Aynı sayfadan \"Client ID\" ve \"Client Secret\" değerlerini kopyala, buraya yapıştır."),
             t("4. Discord açıkken Bağla'ya bas, çıkan pencerede izin ver."),
@@ -1978,7 +1978,7 @@ impl Renderer {
         } else {
             let steps = [
                 t("1. Google hesabında 2 Adımlı Doğrulama açık olmalı."),
-                t("2. Şifre sayfasını aç, ad olarak PCBar yaz, çıkan 16 harfi kopyala."),
+                t("2. Şifre sayfasını aç, ad olarak Perch yaz, çıkan 16 harfi kopyala."),
                 t("3. Mail adresini ve o şifreyi buraya yaz. Normal şifreni yazma."),
             ];
             for (i, step) in steps.into_iter().enumerate() {
@@ -2619,7 +2619,7 @@ impl Renderer {
             self.text(&name, &self.fonts.small, Rect::new(x + 56.0, row.y, w - 66.0, row.h), c, f);
             hits.push(Hit { area: row, track: row, action });
         }
-        let note = t("Telefondan gelenler İndirilenler içindeki PCBar klasörüne kaydedilir.");
+        let note = t("Telefondan gelenler İndirilenler içindeki Perch klasörüne kaydedilir.");
         self.text(note, &self.fonts.small, Rect::new(x, y + 304.0, w, 20.0), look.muted, f);
     }
 
@@ -3281,7 +3281,7 @@ mod tests {
         let explorer = r"C:\Windows\explorer.exe";
         let notepad = r"C:\Windows\notepad.exe";
         // Tanıtım resimlerinde gerçek simge istenirse yeri dışarıdan verilir.
-        let blender = std::env::var("PCBAR_BLENDER").unwrap_or_else(|_| explorer.into());
+        let blender = std::env::var("PERCH_BLENDER").unwrap_or_else(|_| explorer.into());
         let blender = blender.as_str();
         let app = |name: &str, path: &str, mb: u64, cpu, windowed, closed| AppRow {
             key: key_of(name),
@@ -3325,8 +3325,8 @@ mod tests {
     /// Bütün halleri ekran açmadan çizer ve bakılabilsin diye target/goruntu içine yazar.
     #[test]
     fn renders_every_mode() {
-        // Tanıtım resimleri için: PCBAR_DIL=en cargo test renders
-        lang::set_english(std::env::var("PCBAR_DIL").is_ok_and(|l| l == "en"));
+        // Tanıtım resimleri için: PERCH_DIL=en cargo test renders
+        lang::set_english(std::env::var("PERCH_DIL").is_ok_and(|l| l == "en"));
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, Default::default());
         }
@@ -3411,15 +3411,15 @@ mod tests {
         ];
         let bat = |name: &str, kind, percent, charging| Battery { name: name.into(), kind, percent, charging };
         let full_batteries = [
-            bat("Model O", BatteryKind::Mouse, 93, true),
-            bat("FreeBuds 6i", BatteryKind::Headphones, 100, false),
+            bat(if english() { "Mouse" } else { "Fare" }, BatteryKind::Mouse, 93, true),
+            bat(if english() { "Headphones" } else { "Kulaklık" }, BatteryKind::Headphones, 100, false),
         ];
-        let low = [bat("Model O", BatteryKind::Mouse, 12, false), full_batteries[1].clone()];
+        let low = [bat(if english() { "Mouse" } else { "Fare" }, BatteryKind::Mouse, 12, false), full_batteries[1].clone()];
         let player = |id: &str, playing| Player { id: id.into(), name: app_name(id), playing };
         let players = [player("Brave", true), player("Spotify.exe", false)];
         let item = |kind, name: &str, target: &str| Item { kind, name: name.into(), target: target.into() };
         let (file, folder) = if english() { ("scene.blend", "Projects") } else { ("sahne.blend", "Projeler") };
-        let blender_exe = std::env::var("PCBAR_BLENDER").unwrap_or_else(|_| r"C:\Windows\explorer.exe".into());
+        let blender_exe = std::env::var("PERCH_BLENDER").unwrap_or_else(|_| r"C:\Windows\explorer.exe".into());
         let items = [
             item(Kind::Window(5), file, blender_exe.as_str()),
             item(Kind::File, file, &format!(r"D:\{folder}\{file}")),
@@ -3444,7 +3444,7 @@ mod tests {
         let px: Vec<u8> = (0..64 * 36).flat_map(|i| [(i % 64) as u8 * 3, 90, (i / 64) as u8 * 6, 255]).collect();
         history.push(Data::Files(vec![r"C:\\Windows\\notepad.exe".into(), "b".into()]));
         history.push(crate::clip::from_pixels(&px, 64, 36).unwrap());
-        for s in ["#D85A30", "https://github.com/AceRy07/PCBar", "cargo build --release"] {
+        for s in ["#D85A30", "https://github.com/AceRy07/Perch", "cargo build --release"] {
             history.push(Data::Text(s.into()));
         }
         history.items[1].pinned = true;
@@ -3511,7 +3511,7 @@ mod tests {
             someone("2", pick("Örnek Ece", "Sample Erin"), true, false, false),
             someone("3", pick("Örnek Can", "Sample Chris"), true, true, false),
         ];
-        people.extend((4..10).map(|i| someone(&i.to_string(), format!("Kişi {i}"), false, false, false)));
+        people.extend((4..10).map(|i| someone(&i.to_string(), format!("{} {i}", pick("Kişi", "Person")), false, false, false)));
         let voice = discord::Voice { id: "5".into(), name: pick("Sohbet", "Lounge"), guild: pick("Örnek Sunucu", "Sample Server"), people };
         let talking = discord::Status { phase: discord::Phase::On, voice: Some(voice), mute: true, ..Default::default() };
         let alone = discord::Status { phase: discord::Phase::On, last: Some(("5".into(), "Sohbet".into())), ..Default::default() };
@@ -3528,8 +3528,8 @@ mod tests {
             text: text.into(),
         };
         let messages: Vec<(discord::Message, u32)> = [
-            mail_of(discord::Media::None, 0, "akşam oyuna geliyor musun, saat dokuz gibi toplanırız diye düşündük hepimiz"),
-            mail_of(discord::Media::Image, 3, "böyle oldu"),
+            mail_of(discord::Media::None, 0, &pick("akşam oyuna geliyor musun, saat dokuz gibi toplanırız diye düşündük hepimiz", "game tonight? we were thinking of meeting around nine if you are up for it")),
+            mail_of(discord::Media::Image, 3, &pick("böyle oldu", "here is how it went")),
             mail_of(discord::Media::Gif, 1, ""),
             discord::Message { channel: String::new(), guild: String::new(), guild_id: String::new(), ..mail_of(discord::Media::Audio, 1, "") },
         ]
@@ -3539,9 +3539,9 @@ mod tests {
         .zip((0..).map(|i| 61_200 - i * 340))
         .collect();
         let popup = format!("{} · {}\n{}", messages[0].0.author, messages[0].0.place(), messages[0].0.line());
-        let on_phone = phone::Status { met: true, sent: 1, now: Some(("tatil videosu.mp4".into(), 42)), ..Default::default() };
+        let on_phone = phone::Status { met: true, sent: 1, now: Some((pick("tatil videosu.mp4", "holiday.mp4").into(), 42)), ..Default::default() };
         let converting = convert::Status {
-            file: r"D:\Videolar\tatil videosu.mp4".into(),
+            file: pick(r"D:\Videolar\tatil videosu.mp4", r"D:\Videos\holiday.mp4").into(),
             recipe: Recipe::Shorts,
             state: convert::State::Running(64),
         };
@@ -3571,7 +3571,9 @@ mod tests {
             log.add(155_500 + i, r"arka:C:\Windows\explorer.exe", 14_000);
             log.add(155_500 + i, r"arka:C:\Windows\notepad.exe", 5000);
         }
-        let shelf: Vec<String> = [r"C:\Windows\notepad.exe", r"C:\Windows\win.ini", r"C:\Windows\Web", r"D:\Videolar\tatil videosu.mp4", r"D:\Ses\kayıt.wav"].map(Into::into).to_vec();
+        let mut shelf: Vec<String> = [r"C:\Windows\notepad.exe", r"C:\Windows\win.ini", r"C:\Windows\Web"].map(Into::into).to_vec();
+        shelf.push(pick(r"D:\Videolar\tatil videosu.mp4", r"D:\Videos\holiday.mp4"));
+        shelf.push(pick(r"D:\Ses\kayıt.wav", r"D:\Audio\recording.wav"));
         for (name, mode, track, system, theme, energy, confirm) in cases {
             let rows = ROWS;
             let r = Renderer::new(2.0).unwrap();
@@ -3651,7 +3653,7 @@ mod tests {
                 phone_url: "http://192.168.1.34:51877/kX7mQ2vR9tBnW4sL/",
                 phone: &on_phone,
                 phone_skip: &shelf[1..2],
-                convert_pick: "D:\\Videolar\\tatil videosu.mp4",
+                convert_pick: &pick("D:\\Videolar\\tatil videosu.mp4", "D:\\Videos\\holiday.mp4"),
                 convert: Some(&converting),
                 moving: false,
                 drop_over: false,

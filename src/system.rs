@@ -607,14 +607,14 @@ mod tests {
     use super::*;
 
     /// Zararsız bir uygulamayı kapatır, geri açar, zorla kapatır:
-    /// PCBAR_DENEME=<exe> cargo test kapat -- --ignored
+    /// PERCH_DENEME=<exe> cargo test kapat -- --ignored
     #[test]
     #[ignore]
     fn kapat_ve_ac() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let exe = std::env::var("PCBAR_DENEME").unwrap();
+        let exe = std::env::var("PERCH_DENEME").unwrap();
         let key = key_of(&exe);
         let mut w = Worker::default();
         let wait = |w: &mut Worker, closed: bool| {
@@ -639,14 +639,14 @@ mod tests {
     }
 
     /// Kendi penceresini ikinci masaüstüne taşıyıp geri getirir, ekran yerinde kalır:
-    /// PCBAR_DENEME=<exe> cargo test tasi -- --ignored
+    /// PERCH_DENEME=<exe> cargo test tasi -- --ignored
     #[test]
     #[ignore]
     fn masaustune_tasi() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let exe = std::env::var("PCBAR_DENEME").unwrap();
+        let exe = std::env::var("PERCH_DENEME").unwrap();
         let mut child = std::process::Command::new(&exe).spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1200));
         let look = || desktops(windows());

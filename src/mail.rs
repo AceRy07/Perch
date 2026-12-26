@@ -13,7 +13,7 @@ use windows::Storage::Streams::{DataReader, DataWriter, InputStreamOptions};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::HSTRING;
 
-const CREDENTIAL: &str = if cfg!(debug_assertions) { "PCBar/Mail-deneme" } else { "PCBar/Mail" };
+const CREDENTIAL: &str = if cfg!(debug_assertions) { "Perch/Mail-deneme" } else { "Perch/Mail" };
 /// Sunucu yarım saat sessiz bağlantıyı keser; kopmuş bağlantı da böyle anlaşılır.
 const RENEW: Duration = Duration::from_secs(300);
 const ANSWER: Duration = Duration::from_secs(30);
@@ -108,7 +108,7 @@ impl Account {
         let password = if is_app_password(password) { password.split_whitespace().collect() } else { password.trim().into() };
         // Deneme derlemesi bilgisayardaki sahte sunucuya bağlanabilir; yayında bu yol yoktur.
         #[cfg(debug_assertions)]
-        if let Some(port) = std::env::var("PCBAR_POSTA").ok().and_then(|p| p.parse().ok()) {
+        if let Some(port) = std::env::var("PERCH_POSTA").ok().and_then(|p| p.parse().ok()) {
             return Some(Self { address, password, host: "127.0.0.1".into(), port, tls: false });
         }
         Some(Self { address, password, host, port: 993, tls: true })

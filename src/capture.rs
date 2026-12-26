@@ -139,7 +139,7 @@ pub fn start(want: Want, done: fn(Want, Option<Got>)) -> Result<()> {
             *t = (*f as u16 * 140 / 256) as u8;
         }
 
-        let class = w!("PCBarSecim");
+        let class = w!("PerchSecim");
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         // İkinci açılışta sınıf zaten kayıtlıdır.
         RegisterClassExW(&WNDCLASSEXW {
@@ -151,7 +151,7 @@ pub fn start(want: Want, done: fn(Want, Option<Got>)) -> Result<()> {
             ..Default::default()
         });
         let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-        let hwnd = CreateWindowExW(style, class, w!("PCBar"), WS_POPUP, x, y, w, h, None, None, Some(instance), None)?;
+        let hwnd = CreateWindowExW(style, class, w!("Perch"), WS_POPUP, x, y, w, h, None, None, Some(instance), None)?;
         let font = CreateFontW(
             18,
             0,

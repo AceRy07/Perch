@@ -27,7 +27,7 @@ $mt=[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Wind
 $t=$as.MakeGenericMethod($mt).Invoke($null,@($mt::RequestAsync())); [void]$t.Wait(5000); $mgr=$t.Result
 function Brave { $mgr.GetSessions() | ? SourceAppUserModelId -eq 'Brave' | select -First 1 }
 function BS { $s=Brave; if($s){ "$($s.GetPlaybackInfo().PlaybackStatus)" } else {'yok'} }
-[void][M]::SetProcessDPIAware(); $h=[M]::FindWindow('PCBar','PCBar'); $z=[IntPtr]::Zero
+[void][M]::SetProcessDPIAware(); $h=[M]::FindWindow('Perch','Perch'); $z=[IntPtr]::Zero
 function Open { $q=New-Object M+P; $q.x=960; $q.y=150; [M]::WindowFromPoint($q) -eq $h }
 function L($x,$y){ [IntPtr](($y -shl 16) -bor $x) }
 function EnsureOpen { if(-not (Open)){ [void][M]::PostMessage($h,0x201,[IntPtr]1,(L 400 1)); [void][M]::PostMessage($h,0x202,$z,(L 400 1)); Start-Sleep -m 450 } }
@@ -42,7 +42,7 @@ $calan=@($mgr.GetSessions() | ? { "$($_.GetPlaybackInfo().PlaybackStatus)" -eq '
 $null=[Windows.Media.Playback.MediaPlayer,Windows.Media.Playback,ContentType=WindowsRuntime]; $null=[Windows.Media.Playback.MediaPlaybackItem,Windows.Media.Playback,ContentType=WindowsRuntime]; $null=[Windows.Media.Core.MediaSource,Windows.Media.Core,ContentType=WindowsRuntime]
 $n=8000*60; $e=[Text.Encoding]::ASCII; $files=@(); $list=New-Object Windows.Media.Playback.MediaPlaybackList
 $add=[System.Collections.Generic.ICollection[Windows.Media.Playback.MediaPlaybackItem]].GetMethod('Add')
-foreach($i in 1..3){ $f="$env:TEMP\pcbar-test$i.wav"; $files+=$f; $w=New-Object IO.BinaryWriter([IO.File]::Create($f)); $w.Write($e.GetBytes('RIFF'));$w.Write([int](36+$n));$w.Write($e.GetBytes('WAVEfmt '));$w.Write([int]16);$w.Write([int16]1);$w.Write([int16]1);$w.Write([int]8000);$w.Write([int]8000);$w.Write([int16]1);$w.Write([int16]8);$w.Write($e.GetBytes('data'));$w.Write([int]$n);$w.Write([byte[]](,[byte]128*$n));$w.Close()
+foreach($i in 1..3){ $f="$env:TEMP\perch-test$i.wav"; $files+=$f; $w=New-Object IO.BinaryWriter([IO.File]::Create($f)); $w.Write($e.GetBytes('RIFF'));$w.Write([int](36+$n));$w.Write($e.GetBytes('WAVEfmt '));$w.Write([int]16);$w.Write([int16]1);$w.Write([int16]1);$w.Write([int]8000);$w.Write([int]8000);$w.Write([int16]1);$w.Write([int16]8);$w.Write($e.GetBytes('data'));$w.Write([int]$n);$w.Write([byte[]](,[byte]128*$n));$w.Close()
  $it=New-Object Windows.Media.Playback.MediaPlaybackItem ([Windows.Media.Core.MediaSource]::CreateFromUri([Uri]$f)); $d=$it.GetDisplayProperties(); $d.Type='Music'; $d.MusicProperties.Title="Test $i"; $d.MusicProperties.Artist='Sessiz'; $it.ApplyDisplayProperties($d); [void]$add.Invoke($list.Items,[object[]]@($it.PSObject.BaseObject)) }
 $pl=New-Object Windows.Media.Playback.MediaPlayer; $pl.Volume=0; $pl.Source=$list
 function St { "$($pl.PlaybackSession.PlaybackState)" }; function Pos { [math]::Round($pl.PlaybackSession.Position.TotalSeconds,1) }; function No { [int]$list.CurrentItemIndex+1 }
@@ -65,7 +65,7 @@ try {
  $ay="$kok\ayarlar.txt"; $renkler='mavi','yesil','mor','pembe','turuncu','gokkusagi'
  $eski=if(Test-Path $ay){(((Get-Content $ay) -match '^renk=')[0] -replace 'renk=','').Trim()}else{'mavi'}
  Click 765 30; T 'Renk degisti ve kaydedildi' ((Get-Content $ay) -contains 'renk=gokkusagi') (Get-Content $ay); Shot '6gokkusagi'
- $pr=Get-Process pcbar | sort WorkingSet64 | select -Last 1; $ms=0; $sure=0
+ $pr=Get-Process perch | sort WorkingSet64 | select -Last 1; $ms=0; $sure=0
  foreach($k in 1..8){ EnsureOpen; Start-Sleep -m 300; if(-not (Open)){continue}; $pr.Refresh(); $c=$pr.TotalProcessorTime.TotalMilliseconds; $sw=[Diagnostics.Stopwatch]::StartNew(); Start-Sleep -m 1200; if(Open){ $pr.Refresh(); $ms+=$pr.TotalProcessorTime.TotalMilliseconds-$c; $sure+=$sw.ElapsedMilliseconds } }
  if($sure -gt 4000){ $yuk=[math]::Round($ms/$sure/[Environment]::ProcessorCount*100,2); T 'Dalga oynarken islemci %2 alti' ($yuk -lt 2) "%$yuk, $([math]::Round($sure/1000,1)) sn acik panel, RAM $([math]::Round($pr.WorkingSet64/1MB,1)) MB" } else { T 'Dalga oynarken islemci olculemedi' $false "panel yalnizca $sure ms acik kaldi" }
  Shot '7dalga'
@@ -80,5 +80,5 @@ Shot '5donus'
 if($calan){ $calan | % { [void]$_.TryPlayAsync() }; Start-Sleep -m 1500; "yeniden calan: $($calan | % { $_.GetPlaybackInfo().PlaybackStatus })" }
 if(Open){ [void][M]::PostMessage($h,0x312,[IntPtr]1,$z) }
 if((BS) -ne 'yok'){ $n=Fark '2test' '5donus'; T 'Yeni calan oynaticiya kendiliginden gecis' ($n -gt 40) "$n farkli nokta" }
-"SONUC: $ok gecti, $bad kaldi. Brave: $(BS). Bar RAM: $([math]::Round((Get-Process pcbar | measure WorkingSet64 -Maximum).Maximum/1MB,1)) MB"
+"SONUC: $ok gecti, $bad kaldi. Brave: $(BS). Bar RAM: $([math]::Round((Get-Process perch | measure WorkingSet64 -Maximum).Maximum/1MB,1)) MB"
 $o=New-Object Drawing.Bitmap 1610,1130; $g=[Drawing.Graphics]::FromImage($o); $i=0; foreach($s in '1brave','2test','3durdu','4sarma','8ses','6gokkusagi'){ $f="$kok\target\goruntu\muzik-$s.png"; if((Test-Path $f) -and (Get-Item $f).LastWriteTime -gt (Get-Date).AddMinutes(-2)){ $b=[Drawing.Bitmap]::FromFile($f); $g.DrawImage($b,(($i%2)*810),([math]::Floor($i/2)*380),800,370); $b.Dispose() }; $i++ }; $o.Save("$kok\target\goruntu\muzik.png")

@@ -1,10 +1,10 @@
 [package]
-name = "pcbar"
+name = "perch"
 version = "1.0.0"
 edition = "2024"
 description = "A light Dynamic Island style bar for Windows: music, apps, desktops, search, batteries"
 license = "MIT"
-repository = "https://github.com/AceRy07/PCBar"
+repository = "https://github.com/AceRy07/Perch"
 
 [dependencies]
 qrcodegen = "1.8.0"

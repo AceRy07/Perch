@@ -240,7 +240,7 @@ pub fn front_window() -> Option<(String, String)> {
         let n = GetWindowTextW(h, &mut text).max(0) as usize;
         let title = String::from_utf16_lossy(&text[..n]);
         let name = class(h);
-        if h.is_invalid() || ["Progman", "WorkerW", "Shell_TrayWnd", "PCBar"].contains(&name.as_str()) {
+        if h.is_invalid() || ["Progman", "WorkerW", "Shell_TrayWnd", "Perch"].contains(&name.as_str()) {
             return None;
         }
         // Mağaza uygulamalarının çerçevesi başka programa aittir, asıl uygulama içindedir.

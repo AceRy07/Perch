@@ -78,7 +78,7 @@ mod tests {
         set(true).unwrap();
         assert!(silent().unwrap());
         assert_eq!(marker().exists(), !before, "zaten açıksa iz bırakılmaz");
-        let secs = std::env::var("PCBAR_BEKLE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let secs = std::env::var("PERCH_BEKLE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         std::thread::sleep(std::time::Duration::from_secs(secs));
         set(false).unwrap();
         assert_eq!(silent().unwrap(), before, "kullanıcının ayarı geri gelmeli");

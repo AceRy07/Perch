@@ -20,8 +20,8 @@ jobs:
       - run: cargo build --release --locked
       - uses: actions/upload-artifact@v4
         with:
-          name: PCBar
-          path: target/release/pcbar.exe
+          name: Perch
+          path: target/release/perch.exe
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -32,10 +32,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: PCBar
+          name: Perch
       - run: |
-          Rename-Item pcbar.exe PCBar.exe
-          (Get-FileHash PCBar.exe -Algorithm SHA256).Hash | Out-File PCBar.exe.sha256 -Encoding ascii
-          gh release create $env:GITHUB_REF_NAME PCBar.exe PCBar.exe.sha256 --repo $env:GITHUB_REPOSITORY --generate-notes
+          Rename-Item perch.exe Perch.exe
+          (Get-FileHash Perch.exe -Algorithm SHA256).Hash | Out-File Perch.exe.sha256 -Encoding ascii
+          gh release create $env:GITHUB_REF_NAME Perch.exe Perch.exe.sha256 --repo $env:GITHUB_REPOSITORY --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

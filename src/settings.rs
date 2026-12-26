@@ -27,7 +27,7 @@ fn folder() -> &'static PathBuf {
             let _ = std::fs::remove_file(probe);
             return beside;
         }
-        let own = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("PCBar");
+        let own = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("Perch");
         let _ = std::fs::create_dir_all(&own);
         own
     })

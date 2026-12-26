@@ -201,14 +201,14 @@ mod tests {
     }
 
     /// Kendi küçük penceremizi yasaklar: kapanmalı, yeniden açılınca yine kapanmalı.
-    /// PCBAR_DENEME=<exe> cargo test yasakla -- --ignored --nocapture
+    /// PERCH_DENEME=<exe> cargo test yasakla -- --ignored --nocapture
     #[test]
     #[ignore]
     fn yasakla_ve_kapat() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let exe = std::env::var("PCBAR_DENEME").unwrap();
+        let exe = std::env::var("PERCH_DENEME").unwrap();
         let mut rules = Rules::default();
         rules.set(&exe, Verdict::Block);
         let events = std::cell::RefCell::new(Vec::new());

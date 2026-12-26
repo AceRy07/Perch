@@ -23,7 +23,7 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 use windows::core::HSTRING;
 
-const CREDENTIAL: &str = if cfg!(debug_assertions) { "PCBar/Discord-deneme" } else { "PCBar/Discord" };
+const CREDENTIAL: &str = if cfg!(debug_assertions) { "Perch/Discord-deneme" } else { "Perch/Discord" };
 const TOKEN: &str = "https://discord.com/api/oauth2/token";
 /// Kullanıcının kendi Discord uygulamasına yazdığı adres; açılmaz, yalnızca eşleşir.
 pub const REDIRECT: &str = "http://127.0.0.1";
@@ -254,7 +254,7 @@ impl Ends {
         let (mut pipe, mut token) = ("discord-ipc-".to_string(), TOKEN.to_string());
         // Deneme derlemesi sahte Discord'a bağlanabilir; yayında bu yol yoktur.
         if cfg!(debug_assertions)
-            && let Some((p, t)) = std::env::var("PCBAR_DISCORD").ok().as_deref().and_then(|v| v.split_once(';'))
+            && let Some((p, t)) = std::env::var("PERCH_DISCORD").ok().as_deref().and_then(|v| v.split_once(';'))
         {
             (pipe, token) = (p.into(), t.into());
         }

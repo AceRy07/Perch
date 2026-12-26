@@ -1,10 +1,14 @@
 <div align="center">
 
-# PCBar
+# Perch
 
 **A thin line at the top of your Windows screen. Point at it for your music, click it for everything else.**
 
 [Türkçe](README.tr.md) · [Download](../../releases/latest) · [MIT licence](LICENSE)
+
+![build](https://github.com/AceRy07/Perch/actions/workflows/build.yml/badge.svg)
+![Windows 11](https://img.shields.io/badge/Windows-11-0078D4)
+![Rust](https://img.shields.io/badge/Rust-orange)
 
 ![The panel](docs/panel.png)
 
@@ -14,6 +18,17 @@ One small `.exe`, written in Rust. No installer, no account, no web view.
 While it is a line it uses no measurable processor time.
 
 ![The closed strip](docs/strip.png)
+
+## A closer look
+
+|  |  |
+|:---:|:---:|
+| ![Features](docs/features.png) | ![Focus mode](docs/focus.png) |
+| **Features**<br>Switch on only what you use. | **Focus mode**<br>A plan, a clock and fewer distractions. |
+| ![Send to phone](docs/phone.png) | ![Discord](docs/discord.png) |
+| **Send to phone**<br>Scan the code, take your files. | **Discord**<br>Voice channel, mic and messages. |
+| ![Tools](docs/tools.png) | ![Home](docs/panel.png) |
+| **Tools**<br>Timer, to-do list, screen capture. | **Home**<br>Music, volume, apps and desktops. |
 
 ## What it does
 
@@ -39,7 +54,7 @@ While it is a line it uses no measurable processor time.
 
 ## Install
 
-1. Download `PCBar.exe` from the [latest release](../../releases/latest).
+1. Download `Perch.exe` from the [latest release](../../releases/latest).
 2. Put it in a folder of its own. It keeps its settings next to itself.
 3. Open it. Windows may say it does not know the app, because it is not signed: **More info**, then **Run anyway**.
 
@@ -90,7 +105,7 @@ a brand is one function in [`src/devices.rs`](src/devices.rs).
 
 ## Privacy
 
-PCBar goes online for three things only, and only if you set them up: sending your
+Perch goes online for three things only, and only if you set them up: sending your
 finished lessons to your own Notion, watching your inbox for verification
 codes, and getting permission from Discord. After that it only talks to the
 Discord app on your PC, and messages stay in memory, never saved. The inbox is opened read-only over an encrypted connection straight to
@@ -104,7 +119,7 @@ and sends it nowhere. Delete the folder and it is all gone.
 
 - Moving windows between desktops uses a part of Windows that is not
   documented. If an update changes it, only that feature stops.
-- Files added while PCBar was closed show up in search after its next scan.
+- Files added while Perch was closed show up in search after its next scan.
 - An app must show its music to Windows to appear. Spotify and browsers do.
 
 ## Build it
@@ -116,7 +131,7 @@ cargo test
 cargo build --release
 ```
 
-`target\release\pcbar.exe` is the app. The code comments are in Turkish. The
+`target\release\perch.exe` is the app. The code comments are in Turkish. The
 words on screen are in [`src/lang.rs`](src/lang.rs).
 
 ## Folders
@@ -136,4 +151,4 @@ words on screen are in [`src/lang.rs`](src/lang.rs).
 [mxw](https://github.com/korkje/mxw), [OpenRazer](https://github.com/openrazer/openrazer)
 and the Linux HID++ driver for documenting how these devices talk, and
 [VirtualDesktop](https://github.com/MScholtes/VirtualDesktop) for the desktop
-interfaces. PCBar is not connected to any of the brands named here.
+interfaces. Perch is not connected to any of the brands named here.

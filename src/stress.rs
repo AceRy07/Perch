@@ -1,5 +1,5 @@
 //! Bellek hatası avı: arka plan işlerini binlerce kez çalıştırır.
-//! PCBAR_ZOR=<iş> cargo test zorla -- --ignored --nocapture
+//! PERCH_ZOR=<iş> cargo test zorla -- --ignored --nocapture
 
 use crate::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -19,7 +19,7 @@ fn sta() {
 #[test]
 #[ignore]
 fn zorla() {
-    let job = std::env::var("PCBAR_ZOR").unwrap();
+    let job = std::env::var("PERCH_ZOR").unwrap();
     let until = Instant::now() + Duration::from_secs(40);
     let go = move || Instant::now() < until;
     let count = |mut f: Box<dyn FnMut()>| {
@@ -51,9 +51,9 @@ fn zorla() {
                 mta_paths(|p| while go() { for x in p { drop(render::file_icon(x, 32)); } });
                 1
             })],
-            // PCBAR_DENEME: hemen kapanan zararsız bir program.
+            // PERCH_DENEME: hemen kapanan zararsız bir program.
             "ac" => vec![s.spawn(|| {
-                let exe = std::env::var("PCBAR_DENEME").unwrap();
+                let exe = std::env::var("PERCH_DENEME").unwrap();
                 count(Box::new(move || {
                     search::open(&exe);
                     std::thread::sleep(Duration::from_millis(60));
@@ -72,7 +72,7 @@ fn zorla() {
             "izle" => vec![s.spawn(|| {
                 let fresh = Arc::new(Mutex::new(index::Fresh::default()));
                 index::drives().into_iter().for_each(|d| index::watch(d, fresh.clone()));
-                let folder = std::env::var("PCBAR_KLASOR").unwrap();
+                let folder = std::env::var("PERCH_KLASOR").unwrap();
                 let mut i = 0u32;
                 let n = count(Box::new(move || {
                     let f = format!("{folder}\\{}{}.txt", "uzun ad ğüş ".repeat(i as usize % 9), i % 50);

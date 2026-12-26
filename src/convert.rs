@@ -274,7 +274,7 @@ impl Job {
 
 unsafe impl Send for Job {}
 
-/// PATH'teki veya PCBar'ın yanındaki ffmpeg.exe.
+/// PATH'teki veya Perch'in yanındaki ffmpeg.exe.
 pub fn ffmpeg() -> Option<PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf()));
     let paths = std::env::var_os("PATH").unwrap_or_default();
@@ -378,7 +378,7 @@ fn run(file: &str, recipe: Recipe, slot: &Mutex<Slot>, job: Option<&Job>, progre
     }
     // Kaynağın klasörüne yazılamıyorsa İndirilenler'e.
     let beside = source.with_file_name(&name);
-    for target in [free_path(&beside), free_path(&downloads().join("PCBar").join(&name))] {
+    for target in [free_path(&beside), free_path(&downloads().join("Perch").join(&name))] {
         let _ = target.parent().map(std::fs::create_dir_all);
         let mut c = command(&exe);
         c.args(["-n", "-nostats", "-progress", "pipe:1", "-i", file]).args(recipe.args(secs)).arg(&target);
@@ -420,7 +420,7 @@ mod tests {
     #[ignore]
     fn donustur_hepsini() {
         let exe = ffmpeg().expect("ffmpeg yok");
-        let dir = std::env::temp_dir().join(format!("pcbar çevir {}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("perch çevir {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let make = |name: &str, args: &str| {
             let out = dir.join(name);

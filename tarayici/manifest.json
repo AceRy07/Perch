@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "PCBar Odak",
+  "name": "Perch Odak",
   "version": "1.0",
-  "description": "Ders sırasında Instagram ve YouTube Shorts kapalı. Closes Instagram and Shorts while PCBar focus is on.",
+  "description": "Ders sırasında Instagram ve YouTube Shorts kapalı. Closes Instagram and Shorts while Perch focus is on.",
   "minimum_chrome_version": "110",
   "background": { "service_worker": "arka.js" },
   "content_scripts": [
