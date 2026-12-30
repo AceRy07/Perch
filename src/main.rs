@@ -34,6 +34,7 @@ mod report;
 mod rules;
 mod search;
 mod settings;
+mod shortcuts;
 mod shelf;
 mod site;
 mod sound;
@@ -56,6 +57,7 @@ use focus::Focus;
 use report::{Calendar, Race, Report};
 use rules::{Rules, Verdict};
 use plan::{Timer, Todos};
+use shortcuts::Shortcuts;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -107,6 +109,8 @@ const DISCORD_SITE: &str = "https://discord.com/developers/applications";
 const DISCORD_FILE: &str = "discord-sessiz.txt";
 /// Ses kanalları listelenecek Discord sunucularının kimlikleri.
 const DISCORD_SERVERS_FILE: &str = "discord-sunucular.txt";
+/// Sabitlenen programlar ve adresler.
+const SHORTCUT_FILE: &str = "kisayollar.txt";
 /// Panelde tutulan son mesajlar.
 const MESSAGES: usize = 30;
 /// Discord sayfası açıldıktan sonra kopyalanan gizli anahtar bu süre geçmişe alınmaz.
@@ -343,6 +347,7 @@ struct App {
     /// Son mesajlar ve geldikleri saat; yenisi başta, yalnızca bellekte.
     messages: Vec<(discord::Message, u32)>,
     unread: bool,
+    shortcuts: Shortcuts,
     message_popups: bool,
     /// Yarım kalan formdaki uygulama kimliği; panel kapanınca silinmesin.
     discord_id: String,
@@ -517,6 +522,7 @@ impl App {
             discord_scroll: self.discord_scroll,
             messages: &self.messages,
             unread: self.unread,
+            shortcuts: &self.shortcuts.0,
             message_popups: self.message_popups,
             form: &self.form,
             form_at: self.form_at,
@@ -1759,6 +1765,23 @@ impl App {
         }
     }
 
+    fn save_shortcuts(&self) {
+        let _ = std::fs::write(settings::data_file(SHORTCUT_FILE), self.shortcuts.text());
+    }
+
+    fn open_shortcut(&mut self, i: usize) {
+        let Some(s) = self.shortcuts.0.get(i).cloned() else { return };
+        let open = self.system.desktops.iter().flat_map(|d| &d.windows).find(|w| s.owns(&w.path, &w.title));
+        match open.map(|w| w.hwnd) {
+            Some(hwnd) => go_to_window(HWND(hwnd as *mut _)),
+            None => {
+                let kind = if s.app { Kind::App } else { Kind::File };
+                search::start_item(Item { kind, name: s.name, target: s.target });
+            }
+        }
+        self.go(Mode::Line)
+    }
+
     fn read_volume(&mut self) {
         if let Some(l) = self.volume.as_ref().and_then(|v| v.level().ok()) {
             self.level = l;
@@ -2110,6 +2133,31 @@ impl App {
                 }
             }
             Action::DiscordClear => self.messages.clear(),
+            Action::AppOpen(i) => return self.open_shortcut(i),
+            Action::AppRemove(i) => {
+                self.shortcuts.remove(i);
+                self.save_shortcuts();
+            }
+            Action::AppPaste => {
+                if let Some(s) = shortcuts::from_link(&clip::read_text(self.hwnd))
+                    && self.shortcuts.add(s)
+                {
+                    self.save_shortcuts();
+                }
+            }
+            Action::ResultPin(i) => {
+                if let Some(item) = self.items.get(i) {
+                    match self.shortcuts.has(&item.target) {
+                        Some(at) => self.shortcuts.remove(at),
+                        None => drop(self.shortcuts.add(shortcuts::Shortcut {
+                            name: item.name.clone(),
+                            target: item.target.clone(),
+                            app: item.kind == Kind::App,
+                        })),
+                    }
+                    self.save_shortcuts();
+                }
+            }
             Action::DiscordPopups => {
                 self.message_popups = !self.message_popups;
                 let file = settings::data_file(DISCORD_FILE);
@@ -2996,6 +3044,7 @@ fn main() -> Result<()> {
             discord_scroll: 0,
             messages: Vec::new(),
             unread: false,
+            shortcuts: Shortcuts::parse(&std::fs::read_to_string(settings::data_file(SHORTCUT_FILE)).unwrap_or_default()),
             message_popups: !settings::data_file(DISCORD_FILE).exists(),
             discord_id: String::new(),
             discord_site: None,

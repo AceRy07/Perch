@@ -19,6 +19,7 @@ use crate::plan::{Timer, Todo};
 use crate::report::{Calendar, Race, Report, WEEKS, month_name};
 use crate::rules::{Rules, Verdict, exe_of};
 use crate::search::{Item, Kind, Results};
+use crate::shortcuts::{self, Shortcut};
 use crate::shelf;
 use crate::sound::{Choice, Sound};
 use crate::system::{AppRow, Snapshot, Win};
@@ -104,6 +105,13 @@ pub enum Action {
     DiscordServersPage,
     /// Listedeki sunucuyu seçer veya kaldırır.
     DiscordServer(usize),
+    /// Kısayolu açar; programı açıksa öne getirir.
+    AppOpen(usize),
+    AppRemove(usize),
+    /// Panodaki adresi kısayol yapar.
+    AppPaste,
+    /// Arama sonucunu kısayollara ekler veya çıkarır.
+    ResultPin(usize),
     /// Seçili ses kanalına geçer.
     DiscordJoin(usize),
     /// Sesteki kişiyi ne kadar duyduğun.
@@ -369,6 +377,7 @@ pub struct View<'a> {
     pub top_site: Option<(&'a str, u32)>,
     /// Odak sırasında kapatılan son program ve kaç kez kapatıldığı.
     pub blocked: Option<&'a str>,
+    pub shortcuts: &'a [Shortcut],
     /// Şeritte cevap bekleyen soru ve iki düğmesi.
     pub ask: Option<(&'a str, &'a str, &'a str)>,
     /// Şeritteki gelen mesajın yazarı (kimlik, ad).
@@ -418,6 +427,10 @@ const MIC: &str = "\u{E720}";
 const EARS: &str = "\u{E7F6}";
 const CHAT: &str = "\u{E8BD}";
 const HANGUP: &str = "\u{E778}";
+const GRID: &str = "\u{E71D}";
+const UNPIN: &str = "\u{E77A}";
+const GLOBE: &str = "\u{E774}";
+const PLUS: &str = "\u{E710}";
 /// Discord sayfasında sığan mesaj, kişi, kanal ve sunucu satırları.
 pub const MESSAGE_ROWS: usize = 6;
 pub const CHANNEL_ROWS: usize = 9;
@@ -667,6 +680,7 @@ impl Renderer {
             Tab::Usage => self.usage(v, hits),
             Tab::Shelf => self.shelf(v, hits),
             Tab::Discord => self.discord(v, hits),
+            Tab::Apps => self.shortcut_page(v, hits),
             Tab::Look => self.looks(v, hits),
         }
         self.batteries(v);
@@ -1290,7 +1304,7 @@ impl Renderer {
 
     /// Sayfa simgeleri, pillerin sağındaki boşlukta.
     fn tabs(&self, v: &View, hits: &mut Vec<Hit>) {
-        const CELL: f32 = 27.5;
+        const CELL: f32 = 26.0;
         let y = v.shape.y + 212.0 + v.rows as f32 * ROW_H;
         let shown: Vec<Tab> = Tab::ALL.into_iter().filter(|&tab| settings::features().shows(tab)).collect();
         let left = 770.0 - CELL * shown.len() as f32;
@@ -1310,6 +1324,7 @@ impl Renderer {
                 Tab::Usage => CLOCK,
                 Tab::Shelf => BOX,
                 Tab::Discord => CHAT,
+                Tab::Apps => GRID,
                 Tab::Look => PAINT,
             };
             let c = if on { self.accent(v, 0.55) } else { self.look.get().muted };
@@ -1712,7 +1727,8 @@ impl Renderer {
         for (i, item) in v.items.iter().enumerate().skip(v.scroll).take(result_rows(v.rows)) {
             let row = Rect::new(x, top + (i - v.scroll) as f32 * RESULT_H, w, RESULT_H);
             let (open, folder) = (Action::Result(i), Action::ResultFolder(i));
-            let hover = v.hover == Some(open) || v.hover == Some(folder);
+            let pin = Action::ResultPin(i);
+            let hover = v.hover == Some(open) || v.hover == Some(folder) || v.hover == Some(pin);
             if i == v.selected {
                 self.fill(row, 8.0, look.rail, f);
             } else if hover {
@@ -1740,7 +1756,100 @@ impl Renderer {
                 self.text(FOLDER, &self.fonts.icon_small, area, c, f);
                 hits.push(Hit { area, track: area, action: folder });
             }
+            let pinnable = !matches!(item.kind, Kind::Window(_)) && settings::features().shows(Tab::Apps);
+            if pinnable && (hover || i == v.selected) {
+                let right = if matches!(item.kind, Kind::File | Kind::Folder) { 64.0 } else { 34.0 };
+                let area = Rect::new(x + w - right, row.y + 2.0, 26.0, 24.0);
+                let pinned = v.shortcuts.iter().any(|s| s.target.eq_ignore_ascii_case(&item.target));
+                let c = if v.hover == Some(pin) { look.text } else { look.muted };
+                self.text(if pinned { UNPIN } else { PIN }, &self.fonts.icon_small, area, c, f);
+                hits.push(Hit { area, track: area, action: pin });
+            }
         }
+    }
+
+    fn shortcut_page(&self, v: &View, hits: &mut Vec<Hit>) {
+        const COLS: usize = 6;
+        const CELL_W: f32 = 740.0 / COLS as f32;
+        const CELL_H: f32 = 84.0;
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Kısayollar"), &self.fonts.header, Rect::new(x, y, 200.0, 26.0), look.muted, f);
+        let paste = Rect::new(x + w - 180.0, y, 180.0, 26.0);
+        self.pill(t("Panodaki adresi ekle"), Action::AppPaste, false, paste, v, hits);
+        let search = settings::features().shows(Tab::Search);
+        let add = search && v.shortcuts.len() < shortcuts::MAX;
+        let cell = |i: usize| {
+            let (col, row) = ((i % COLS) as f32, (i / COLS) as f32);
+            Rect::new(x + col * CELL_W + 2.0, y + 36.0 + row * CELL_H, CELL_W - 4.0, CELL_H - 4.0)
+        };
+        // Kısa adlar ortalanır, uzunlar kutuya sığacak kadar küçülür.
+        let label = |name: &str, r: Rect, c| {
+            let r = Rect::new(r.x + 4.0, r.y + 54.0, r.w - 8.0, 20.0);
+            let w = self.width(name, &self.fonts.small);
+            if w <= r.w {
+                self.text(name, &self.fonts.small, Rect::new(r.x + (r.w - w) / 2.0, r.y, w + 1.0, r.h), c, f);
+            } else {
+                self.fitted(name, &self.fonts.fit_strip, r, c, f);
+            }
+        };
+        for (i, s) in v.shortcuts.iter().enumerate().take(shortcuts::MAX) {
+            let r = cell(i);
+            let (open, remove) = (Action::AppOpen(i), Action::AppRemove(i));
+            let hover = v.hover == Some(open) || v.hover == Some(remove);
+            if hover {
+                self.fill(r, 10.0, look.faint, f);
+            }
+            self.shortcut_icon(&s.target, Rect::new(r.x + r.w / 2.0 - 20.0, r.y + 10.0, 40.0, 40.0), v);
+            label(&s.name, r, look.text);
+            hits.push(Hit { area: r, track: r, action: open });
+            if hover {
+                let area = Rect::new(r.x + r.w - 24.0, r.y + 2.0, 22.0, 22.0);
+                if v.hover == Some(remove) {
+                    self.fill(area, 11.0, look.rail, f);
+                }
+                self.text(CROSS, &self.fonts.icon_small, area, look.muted, f);
+                hits.push(Hit { area, track: area, action: remove });
+            }
+        }
+        if add {
+            let r = cell(v.shortcuts.len());
+            let action = Action::Tab(Tab::Search);
+            self.fill(r, 10.0, if v.hover == Some(action) { look.rail } else { look.faint }, f);
+            let mark = Rect::new(r.x, r.y + 10.0, r.w, 40.0);
+            self.text(PLUS, &self.fonts.icon, mark, look.muted, f);
+            label(t("Ekle"), r, look.muted);
+            hits.push(Hit { area: r, track: r, action });
+        }
+        if v.shortcuts.is_empty() {
+            let hint = if search {
+                t("Ekle'ye bas, programı ara ve yanındaki raptiyeye tıkla.")
+            } else {
+                t("Program eklemek için Arama özelliğini aç.")
+            };
+            self.text(hint, &self.fonts.center, Rect::new(x, y + 160.0, w, 24.0), look.muted, f);
+        }
+    }
+
+    /// Kısayolun büyük simgesi; adreslerde küre, Windows ayarında dişli.
+    fn shortcut_icon(&self, target: &str, r: Rect, v: &View) {
+        const SIDE: i32 = 64;
+        let glyph = if target.starts_with("http") {
+            GLOBE
+        } else if target.starts_with("ms-") {
+            GEAR
+        } else {
+            let mut cache = self.icons.borrow_mut();
+            let b = cache.entry(format!("kisa:{target}")).or_insert_with(|| {
+                shelf::picture(target, SIDE).and_then(|px| self.bitmap(&px, SIDE as u32, SIDE as u32).ok())
+            });
+            if let Some(b) = b {
+                let _ = self.picture(b, SIDE as f32, r, 0.0, v.fade);
+                return;
+            }
+            PAGE
+        };
+        self.text(glyph, &self.fonts.icon, r, self.accent(v, 0.55), v.fade);
     }
 
     fn pill(&self, label: &str, action: Action, on: bool, r: Rect, v: &View, hits: &mut Vec<Hit>) {
@@ -2958,16 +3067,16 @@ impl Renderer {
         self.text(t("Özellikler"), &self.fonts.header, Rect::new(x, y, 200.0, 24.0), look.muted, f);
         self.pill(t("Geri"), Action::Features, false, Rect::new(x + 670.0, y - 4.0, 70.0, 24.0), v, hits);
         for (i, feature) in Feature::ALL.into_iter().enumerate() {
-            let row = Rect::new(x, y + 30.0 + i as f32 * 34.0, 250.0, 30.0);
+            let row = Rect::new(x, y + 28.0 + i as f32 * 30.0, 250.0, 28.0);
             let pick = Action::FeaturePick(feature);
             if feature == v.feature_at || v.hover == Some(pick) {
                 self.fill(row, 8.0, if feature == v.feature_at { look.rail } else { look.faint }, f);
             }
-            let name = Rect::new(row.x + 10.0, row.y + 6.0, 170.0, 20.0);
+            let name = Rect::new(row.x + 10.0, row.y + 4.0, 170.0, 20.0);
             self.text(about(feature)[0], &self.fonts.body, name, if on.on(feature) { look.text } else { look.muted }, f);
             hits.push(Hit { area: Rect { w: 180.0, ..row }, track: row, action: pick });
             let label = if on.on(feature) { t("açık") } else { t("kapalı") };
-            let r = Rect::new(row.x + 186.0, row.y + 3.0, 58.0, 24.0);
+            let r = Rect::new(row.x + 186.0, row.y + 2.0, 58.0, 24.0);
             self.pill(label, Action::Feature(feature), on.on(feature), r, v, hits);
         }
         let [name, what, how, needs] = about(v.feature_at);
@@ -3502,6 +3611,12 @@ fn about(f: Feature) -> [&'static str; 4] {
             t("Konuşma simgesine tıkla, sayfadaki dört adımı bir kez yap, Bağla'ya bas."),
             t("Discord masaüstü uygulaması ve kendi Discord uygulamanın kimliği."),
         ],
+        Feature::Apps => [
+            t("Kısayollar"),
+            t("Sık kullandığın programlar ve siteler tek tıkla açılır; açık olan öne gelir."),
+            t("Aramada programın yanındaki raptiyeye tıkla."),
+            t("Bir şey gerekmez."),
+        ],
         Feature::Mail => [
             t("Mail kodları"),
             t("Maile gelen doğrulama kodunu barda gösterir, tek tıkla kopyalar."),
@@ -3636,6 +3751,7 @@ mod tests {
             ("50-discord-bos", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("54-discord-kanallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("55-discord-sunucular", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("56-kisayollar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("51-ozellikler", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("51-serit-ses", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
             ("52-serit-ses-muziksiz", Mode::Strip, None, &full, Theme::Purple, calm, None),
@@ -3806,6 +3922,15 @@ mod tests {
                 .collect();
             Arc::new(Cover { pixels })
         };
+        let pin = |name: &str, target: &str| Shortcut { name: name.into(), target: target.into(), app: false };
+        let windir = std::env::var("WINDIR").unwrap_or_default();
+        let pins = [
+            pin("Notepad", &format!(r"{windir}\notepad.exe")),
+            pin("Explorer", &format!(r"{windir}\explorer.exe")),
+            pin("claude.ai", "https://claude.ai"),
+            pin(&pick("Ses ayarları", "Sound settings"), "ms-settings:sound"),
+            pin("A very long application name here", r"C:\none\x.exe"),
+        ];
         let mut discord_avatars = HashMap::new();
         discord_avatars.insert("1".to_string(), avatar_of(220, 80, 90));
         discord_avatars.insert("2".to_string(), avatar_of(70, 140, 220));
@@ -3888,6 +4013,7 @@ mod tests {
                     "21-araclar" => Tab::Tools,
                     "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" | "36-ada" | "37-ada-gece" | "38-ada-firtina" | "39-ada-ilk" => Tab::Focus,
                     "10-raf" | "11-raf-bos" | "40-telefon" | "41-donustur" => Tab::Shelf,
+                    "56-kisayollar" => Tab::Apps,
                     "47-discord" | "48-discord-izin" | "49-discord-ses" | "50-discord-bos" | "54-discord-kanallar" | "55-discord-sunucular" => Tab::Discord,
                     "12-tema" | "51-ozellikler" => Tab::Look,
                     _ => Tab::Home,
@@ -3945,6 +4071,7 @@ mod tests {
                 discord_scroll: 0,
                 messages: if ["49-discord-ses", "54-discord-kanallar"].contains(&name) { &messages } else { &[] },
                 unread: name == "3-panel",
+                shortcuts: if name == "56-kisayollar" { &pins } else { &[] },
                 message_popups: name != "50-discord-bos",
                 code: (name == "43-mail-bagli").then_some("482913"),
                 phone_url: "http://192.168.1.34:51877/kX7mQ2vR9tBnW4sL/",
@@ -4029,6 +4156,7 @@ mod tests {
             let told = v.notice.is_some() || v.ask.is_some();
             assert_eq!(has(Action::Answer(false)), ["28-soru", "44-kod", "53-mesaj"].contains(&name), "{name}");
             assert_eq!(has(Action::DiscordConnect), name == "47-discord", "{name}");
+            assert_eq!(has(Action::AppOpen(4)) && has(Action::AppPaste), name == "56-kisayollar", "{name}");
             assert_eq!(has(Action::DiscordLeave) && has(Action::DiscordMessage(5)), name == "49-discord-ses", "{name}");
             assert_eq!(has(Action::DiscordChannels), name == "49-discord-ses", "{name}");
             assert_eq!(has(Action::PersonVolume(0)), name == "49-discord-ses", "{name}");

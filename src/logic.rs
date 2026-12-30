@@ -567,6 +567,7 @@ pub fn calm(c: [f32; 3]) -> [f32; 3] {
 pub enum Tab {
     Home,
     Search,
+    Apps,
     Clips,
     Tools,
     Focus,
@@ -577,9 +578,10 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Home,
         Tab::Search,
+        Tab::Apps,
         Tab::Clips,
         Tab::Tools,
         Tab::Focus,
@@ -601,10 +603,11 @@ pub enum Feature {
     Shelf,
     Discord,
     Mail,
+    Apps,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 8] = [
+    pub const ALL: [Feature; 9] = [
         Feature::Search,
         Feature::Clips,
         Feature::Tools,
@@ -613,6 +616,7 @@ impl Feature {
         Feature::Shelf,
         Feature::Discord,
         Feature::Mail,
+        Feature::Apps,
     ];
 
     /// Ayar dosyasındaki adı.
@@ -625,6 +629,7 @@ impl Feature {
             Feature::Usage => "sure",
             Feature::Shelf => "raf",
             Feature::Discord => "discord",
+            Feature::Apps => "kisayol",
             Feature::Mail => "mail",
         }
     }
@@ -671,6 +676,7 @@ impl Features {
             Tab::Usage => Feature::Usage,
             Tab::Shelf => Feature::Shelf,
             Tab::Discord => Feature::Discord,
+            Tab::Apps => Feature::Apps,
         };
         self.on(needs)
     }

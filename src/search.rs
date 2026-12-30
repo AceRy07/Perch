@@ -365,6 +365,16 @@ pub fn open(target: &str) {
     });
 }
 
+/// Arama kapalıyken de çalışsın diye kendi iş parçacığında açar.
+pub fn start_item(item: Item) {
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        launch(&item, false);
+    });
+}
+
 fn launch(item: &Item, folder: bool) {
     crate::recorder::step("baslat");
     unsafe {
