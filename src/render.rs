@@ -3,6 +3,7 @@
 
 use crate::blender::{Job, Work};
 use crate::capture::{self, Want};
+use crate::claude;
 use crate::clip::{Clip, Data};
 use crate::convert::{self, Recipe};
 use crate::cover::{self, Cover};
@@ -110,6 +111,10 @@ pub enum Action {
     AppRemove(usize),
     /// Panodaki adresi kısayol yapar.
     AppPaste,
+    /// Claude hesaplarının sayfasını açar veya kapatır.
+    ClaudePage,
+    /// Hesabın Claude uygulamasını açar.
+    ClaudeOpen(usize),
     /// Arama sonucunu kısayollara ekler veya çıkarır.
     ResultPin(usize),
     /// Seçili ses kanalına geçer.
@@ -378,6 +383,8 @@ pub struct View<'a> {
     /// Odak sırasında kapatılan son program ve kaç kez kapatıldığı.
     pub blocked: Option<&'a str>,
     pub shortcuts: &'a [Shortcut],
+    pub claude: &'a [claude::Account],
+    pub claude_open: bool,
     /// Şeritte cevap bekleyen soru ve iki düğmesi.
     pub ask: Option<(&'a str, &'a str, &'a str)>,
     /// Şeritteki gelen mesajın yazarı (kimlik, ad).
@@ -680,6 +687,7 @@ impl Renderer {
             Tab::Usage => self.usage(v, hits),
             Tab::Shelf => self.shelf(v, hits),
             Tab::Discord => self.discord(v, hits),
+            Tab::Apps if v.claude_open => self.claude_page(v, hits),
             Tab::Apps => self.shortcut_page(v, hits),
             Tab::Look => self.looks(v, hits),
         }
@@ -1777,6 +1785,10 @@ impl Renderer {
         self.text(t("Kısayollar"), &self.fonts.header, Rect::new(x, y, 200.0, 26.0), look.muted, f);
         let paste = Rect::new(x + w - 180.0, y, 180.0, 26.0);
         self.pill(t("Panodaki adresi ekle"), Action::AppPaste, false, paste, v, hits);
+        if !v.claude.is_empty() {
+            let r = Rect::new(paste.x - 86.0, y, 80.0, 26.0);
+            self.pill("Claude", Action::ClaudePage, false, r, v, hits);
+        }
         let search = settings::features().shows(Tab::Search);
         let add = search && v.shortcuts.len() < shortcuts::MAX;
         let cell = |i: usize| {
@@ -1828,6 +1840,66 @@ impl Renderer {
                 t("Program eklemek için Arama özelliğini aç.")
             };
             self.text(hint, &self.fonts.center, Rect::new(x, y + 160.0, w, 24.0), look.muted, f);
+        }
+    }
+
+    /// Her Claude hesabı bir sütun: kalan limit ve son Code konuşmaları.
+    fn claude_page(&self, v: &View, hits: &mut Vec<Hit>) {
+        const COL: f32 = 250.0;
+        let (x, y, f) = (30.0, v.shape.y + 14.0, v.fade);
+        let look = self.look.get();
+        let now = claude::now_ms();
+        self.pill(t("Geri"), Action::ClaudePage, false, Rect::new(x + 670.0, y, 70.0, 26.0), v, hits);
+        for (i, a) in v.claude.iter().enumerate().take(3) {
+            let cx = x + i as f32 * COL;
+            let w = COL - 16.0;
+            let action = Action::ClaudeOpen(i);
+            let name = if a.name == claude::MAIN { "Claude".into() } else { format!("Claude {}", a.name) };
+            self.pill(&name, action, false, Rect::new(cx, y, 130.0, 26.0), v, hits);
+            let mut top = y + 36.0;
+            if a.limits.is_empty() {
+                let r = Rect::new(cx, top, w, 80.0);
+                self.text(t("Limit bilgisi yok. Bu hesapta Code konuşması açınca gelir."), &self.fonts.note, r, look.muted, f);
+                top += 92.0;
+            }
+            for l in &a.limits {
+                let label = if l.week { t("Haftalık") } else { t("5 saatlik") };
+                // Yenilenme anı geçtiyse dosyadaki yüzde eskidir.
+                let fresh = l.resets <= now;
+                let used = if fresh { 0 } else { l.used };
+                let left = format!("{} {}", percent(f32::from(100 - used)), t("kaldı"));
+                self.text(label, &self.fonts.small, Rect::new(cx, top, 100.0, 18.0), look.text, f);
+                self.text(&left, &self.fonts.small_right, Rect::new(cx + w - 130.0, top, 130.0, 18.0), look.text, f);
+                let rail = Rect::new(cx, top + 21.0, w, 4.0);
+                self.fill(rail, 2.0, look.rail, f);
+                let part = f32::from(100 - used) / 100.0;
+                let c = if used >= 85 { DANGER } else { self.accent(v, 0.55) };
+                self.fill(Rect::new(rail.x, rail.y, rail.w * part, rail.h), 2.0, c, f);
+                let when = if fresh {
+                    t("yenilendi").to_string()
+                } else {
+                    format!("{} {}", t("yenilenmeye"), claude::sure::span(l.resets - now, english()))
+                };
+                self.text(&when, &self.fonts.tiny, Rect::new(cx, top + 27.0, w, 16.0), look.muted, f);
+                top += 46.0;
+            }
+            if a.limits.len() == 1 {
+                top += 46.0;
+            }
+            self.fill(Rect::new(cx, top, w, 1.0), 0.0, look.faint, f);
+            top += 6.0;
+            if a.sessions.is_empty() {
+                let r = Rect::new(cx, top + 4.0, w, 40.0);
+                self.text(t("Code konuşması yok."), &self.fonts.note, r, look.muted, f);
+            }
+            for (n, s) in a.sessions.iter().enumerate().take(claude::SESSIONS) {
+                let r = Rect::new(cx, top + n as f32 * 34.0, w, 33.0);
+                self.text(&s.title, &self.fonts.small, Rect::new(r.x, r.y + 1.0, w, 17.0), look.text, f);
+                let ago = claude::sure::span(now.saturating_sub(s.at), english());
+                let under = format!("{} · {ago}", s.folder);
+                self.text(&under, &self.fonts.tiny, Rect::new(r.x, r.y + 17.0, w, 15.0), look.muted, f);
+                hits.push(Hit { area: r, track: r, action });
+            }
         }
     }
 
@@ -3751,6 +3823,7 @@ mod tests {
             ("50-discord-bos", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("54-discord-kanallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("55-discord-sunucular", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("57-claude", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("56-kisayollar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("51-ozellikler", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("51-serit-ses", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
@@ -3931,6 +4004,24 @@ mod tests {
             pin(&pick("Ses ayarları", "Sound settings"), "ms-settings:sound"),
             pin("A very long application name here", r"C:\none\x.exe"),
         ];
+        let now = claude::now_ms();
+        let limit = |week, used, hours: u64| claude::Limit { week, used, resets: now + hours * 3_600_000 + 600_000 };
+        let talk = |title: String, folder: &str, mins: u64| claude::Session { title, folder: folder.into(), at: now - mins * 60_000 };
+        let accounts = [
+            claude::Account {
+                name: claude::MAIN.into(),
+                limits: vec![limit(false, 42, 1), limit(true, 6, 163)],
+                at: now,
+                sessions: (1..6).map(|i| talk(format!("{} {i}", pick("Örnek konuşma, oldukça uzun bir başlık", "Sample chat with a rather long title")), "Project", i * 47)).collect(),
+            },
+            claude::Account {
+                name: "Work".into(),
+                limits: vec![limit(false, 91, 3), limit(true, 70, 40)],
+                at: now,
+                sessions: vec![talk(pick("Rapor taslağı", "Report draft"), "docs", 1500)],
+            },
+            claude::Account { name: "Side".into(), ..Default::default() },
+        ];
         let mut discord_avatars = HashMap::new();
         discord_avatars.insert("1".to_string(), avatar_of(220, 80, 90));
         discord_avatars.insert("2".to_string(), avatar_of(70, 140, 220));
@@ -4013,7 +4104,7 @@ mod tests {
                     "21-araclar" => Tab::Tools,
                     "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" | "36-ada" | "37-ada-gece" | "38-ada-firtina" | "39-ada-ilk" => Tab::Focus,
                     "10-raf" | "11-raf-bos" | "40-telefon" | "41-donustur" => Tab::Shelf,
-                    "56-kisayollar" => Tab::Apps,
+                    "56-kisayollar" | "57-claude" => Tab::Apps,
                     "47-discord" | "48-discord-izin" | "49-discord-ses" | "50-discord-bos" | "54-discord-kanallar" | "55-discord-sunucular" => Tab::Discord,
                     "12-tema" | "51-ozellikler" => Tab::Look,
                     _ => Tab::Home,
@@ -4072,6 +4163,8 @@ mod tests {
                 messages: if ["49-discord-ses", "54-discord-kanallar"].contains(&name) { &messages } else { &[] },
                 unread: name == "3-panel",
                 shortcuts: if name == "56-kisayollar" { &pins } else { &[] },
+                claude: if name.starts_with("56-") || name == "57-claude" { &accounts } else { &[] },
+                claude_open: name == "57-claude",
                 message_popups: name != "50-discord-bos",
                 code: (name == "43-mail-bagli").then_some("482913"),
                 phone_url: "http://192.168.1.34:51877/kX7mQ2vR9tBnW4sL/",
@@ -4157,6 +4250,7 @@ mod tests {
             assert_eq!(has(Action::Answer(false)), ["28-soru", "44-kod", "53-mesaj"].contains(&name), "{name}");
             assert_eq!(has(Action::DiscordConnect), name == "47-discord", "{name}");
             assert_eq!(has(Action::AppOpen(4)) && has(Action::AppPaste), name == "56-kisayollar", "{name}");
+            assert_eq!(has(Action::ClaudeOpen(2)), name == "57-claude", "{name}");
             assert_eq!(has(Action::DiscordLeave) && has(Action::DiscordMessage(5)), name == "49-discord-ses", "{name}");
             assert_eq!(has(Action::DiscordChannels), name == "49-discord-ses", "{name}");
             assert_eq!(has(Action::PersonVolume(0)), name == "49-discord-ses", "{name}");

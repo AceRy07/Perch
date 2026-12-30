@@ -44,7 +44,7 @@ While it is a line it uses no measurable processor time.
 | **File shelf** | Drop files on the line, drag them out somewhere else. |
 | **Mail codes** | A verification code lands in your inbox, the bar shows it, one click copies it. Gmail, iCloud, Yahoo, Yandex and other IMAP mail, with an app password. |
 | **Discord** | Who is in your voice channel and who is talking, with mic, headphone and leave buttons. Join voice channels of the servers you pick straight from the bar, turn one person down just for you, and see profile pictures. Messages Discord notifies you about show up with sender, channel and kind. Needs your own free Discord application, the bar walks you through it. |
-| **Shortcuts** | Your favourite apps, files and sites one click away; a running app comes to the front instead of starting again. Pin from Search or add a copied link (up to 18). |
+| **Shortcuts** | Your favourite apps, files and sites one click away; a running app comes to the front instead of starting again. Pin from Search or add a copied link (up to 18). With Claude desktop installed, a **Claude** page lists recent Code chats; with Prism meters on, it also shows each account's remaining 5-hour and weekly limit. Only files on your PC are read. |
 | **Send to phone** | Scan a QR code and download the files on the shelf over your own Wi-Fi, or send files back. Nothing leaves your network. |
 | **Convert** | Video, sound, pictures and GIFs, using [FFmpeg](https://ffmpeg.org) if you have it. |
 | **Blender** | The line fills up while a render runs, and tells you when it is done. Blender running without a window, for example from an AI agent, shows its project, step and time. |

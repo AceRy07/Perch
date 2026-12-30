@@ -2,6 +2,7 @@
 //! tıklayınca panel olur.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod claude;
 mod attention;
 mod battery;
 mod blender;
@@ -104,6 +105,7 @@ const WM_SOUND_FILE: u32 = WM_APP + 12;
 const WM_SHELF: u32 = WM_APP + 13;
 const WM_MAIL: u32 = WM_APP + 14;
 const WM_DISCORD: u32 = WM_APP + 15;
+const WM_CLAUDE: u32 = WM_APP + 16;
 const DISCORD_SITE: &str = "https://discord.com/developers/applications";
 /// Varsa Discord mesajları şeritte görünmez.
 const DISCORD_FILE: &str = "discord-sessiz.txt";
@@ -348,6 +350,9 @@ struct App {
     messages: Vec<(discord::Message, u32)>,
     unread: bool,
     shortcuts: Shortcuts,
+    claude: Vec<claude::Account>,
+    claude_news: Arc<Mutex<Option<Vec<claude::Account>>>>,
+    claude_open: bool,
     message_popups: bool,
     /// Yarım kalan formdaki uygulama kimliği; panel kapanınca silinmesin.
     discord_id: String,
@@ -523,6 +528,8 @@ impl App {
             messages: &self.messages,
             unread: self.unread,
             shortcuts: &self.shortcuts.0,
+            claude: &self.claude,
+            claude_open: self.claude_open,
             message_popups: self.message_popups,
             form: &self.form,
             form_at: self.form_at,
@@ -688,6 +695,7 @@ impl App {
                 self.form[0] = self.discord_id.clone();
                 self.discord.send(discord::Cmd::Refresh);
             }
+            Tab::Apps => self.read_claude(),
             Tab::Search => {
                 self.query.clear();
                 self.items.clear();
@@ -933,6 +941,7 @@ impl App {
         self.discord_channels = false;
         self.discord_servers_open = false;
         self.discord_scroll = 0;
+        self.claude_open = false;
         // Telefon aktarımı panel kapansa da sürer, yalnızca sayfadan çıkılır.
         self.shelf_page = ShelfPage::Files;
         self.close_form();
@@ -1765,6 +1774,38 @@ impl App {
         }
     }
 
+    /// Konuşma dosyaları büyük olabilir, arka planda okunur.
+    fn read_claude(&self) {
+        let slot = self.claude_news.clone();
+        let target = self.hwnd.0 as isize;
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            *slot.lock().unwrap() = Some(claude::accounts());
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_CLAUDE, WPARAM(0), LPARAM(0));
+        });
+    }
+
+    fn on_claude(&mut self) {
+        let Some(new) = self.claude_news.lock().unwrap().take() else { return };
+        self.claude = new;
+        if self.anim.is_none() && self.mode == Mode::Panel && self.tab == Tab::Apps {
+            self.redraw();
+        }
+    }
+
+    fn open_claude(&mut self, i: usize) {
+        let Some(name) = self.claude.get(i).map(|a| a.name.clone()) else { return };
+        if name != claude::MAIN {
+            let target = format!("shell:AppsFolder\\Prism.Claude.{name}");
+            search::start_item(Item { kind: Kind::App, name, target });
+        } else if let Some(at) = self.shortcuts.0.iter().position(|s| s.name == "Claude") {
+            return self.open_shortcut(at);
+        } else {
+            search::open("claude://");
+        }
+        self.go(Mode::Line)
+    }
+
     fn save_shortcuts(&self) {
         let _ = std::fs::write(settings::data_file(SHORTCUT_FILE), self.shortcuts.text());
     }
@@ -2138,6 +2179,13 @@ impl App {
                 self.shortcuts.remove(i);
                 self.save_shortcuts();
             }
+            Action::ClaudePage => {
+                self.claude_open = !self.claude_open;
+                if self.claude_open {
+                    self.read_claude();
+                }
+            }
+            Action::ClaudeOpen(i) => return self.open_claude(i),
             Action::AppPaste => {
                 if let Some(s) = shortcuts::from_link(&clip::read_text(self.hwnd))
                     && self.shortcuts.add(s)
@@ -2717,6 +2765,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_NOTION => with_app(App::on_notion),
         WM_MAIL => with_app(App::on_mail),
         WM_DISCORD => with_app(App::on_discord),
+        WM_CLAUDE => with_app(App::on_claude),
         WM_SHELF => with_app(App::on_shelf_news),
         WM_CLIPBOARDUPDATE => with_app(App::on_clipboard),
         WM_CLIP => with_app(App::on_arrived),
@@ -3044,6 +3093,9 @@ fn main() -> Result<()> {
             discord_scroll: 0,
             messages: Vec::new(),
             unread: false,
+            claude: Vec::new(),
+            claude_news: Arc::default(),
+            claude_open: false,
             shortcuts: Shortcuts::parse(&std::fs::read_to_string(settings::data_file(SHORTCUT_FILE)).unwrap_or_default()),
             message_popups: !settings::data_file(DISCORD_FILE).exists(),
             discord_id: String::new(),
