@@ -1848,23 +1848,23 @@ impl Renderer {
 
     /// Her Claude hesabı bir sütun: kalan limit ve son Code konuşmaları.
     fn claude_page(&self, v: &View, hits: &mut Vec<Hit>) {
-        const COL: f32 = 250.0;
         let (x, y, f) = (30.0, v.shape.y + 14.0, v.fade);
         let look = self.look.get();
         let now = claude::now_ms();
-        self.pill(t("Geri"), Action::ClaudePage, false, Rect::new(x + 670.0, y, 70.0, 26.0), v, hits);
-        // Antigravity kurulu ise kotası en üstte durur, hesaplar onun altından başlar.
-        let y = if v.quota.is_empty() { y } else {
-            self.quota_strip(v, y);
-            y + 48.0
-        };
-        let rows = if v.quota.is_empty() { claude::SESSIONS } else { claude::SESSIONS - 1 };
-        for (i, a) in v.claude.iter().enumerate().take(3) {
-            let cx = x + i as f32 * COL;
-            let w = COL - 16.0;
+        self.pill(t("Geri"), Action::ClaudePage, false, Rect::new(x + 680.0, y, 60.0, 26.0), v, hits);
+        // Antigravity kurulu ise ana hesabın yanında kendi sütununda durur.
+        let extra = usize::from(!v.quota.is_empty());
+        let shown = v.claude.len().min(4 - extra);
+        let col = 740.0 / (shown + extra).max(3) as f32;
+        if extra == 1 {
+            self.quota_column(v, x + col, y, col - 16.0);
+        }
+        for (i, a) in v.claude.iter().enumerate().take(shown) {
+            let cx = x + (i + if i > 0 { extra } else { 0 }) as f32 * col;
+            let w = col - 16.0;
             let action = Action::ClaudeOpen(i);
             let name = if a.name == claude::MAIN { "Claude".into() } else { format!("Claude {}", a.name) };
-            self.pill(&name, action, false, Rect::new(cx, y, 130.0, 26.0), v, hits);
+            self.pill(&name, action, false, Rect::new(cx, y, 120.0, 26.0), v, hits);
             let mut top = y + 36.0;
             if a.limits.is_empty() {
                 let r = Rect::new(cx, top, w, 80.0);
@@ -1901,7 +1901,7 @@ impl Renderer {
                 let r = Rect::new(cx, top + 4.0, w, 40.0);
                 self.text(t("Code konuşması yok."), &self.fonts.note, r, look.muted, f);
             }
-            for (n, s) in a.sessions.iter().enumerate().take(rows) {
+            for (n, s) in a.sessions.iter().enumerate().take(claude::SESSIONS) {
                 let r = Rect::new(cx, top + n as f32 * 34.0, w, 33.0);
                 self.text(&s.title, &self.fonts.small, Rect::new(r.x, r.y + 1.0, w, 17.0), look.text, f);
                 let ago = claude::sure::span(now.saturating_sub(s.at), english());
@@ -1912,26 +1912,26 @@ impl Renderer {
         }
     }
 
-    /// Antigravity'nin dört kotası yan yana: kalan yüzde ve yenilenme süresi.
-    fn quota_strip(&self, v: &View, y: f32) {
-        let (x, f) = (30.0, v.fade);
+    /// Antigravity'nin dört kotası alt alta: kalan yüzde ve yenilenme süresi.
+    fn quota_column(&self, v: &View, x: f32, y: f32, w: f32) {
+        let f = v.fade;
         let look = self.look.get();
         let now = claude::now_ms();
-        self.text("Antigravity", &self.fonts.header, Rect::new(x, y, 100.0, 26.0), look.muted, f);
+        self.text("Antigravity", &self.fonts.header, Rect::new(x, y, w.min(100.0), 26.0), look.muted, f);
         for (i, q) in v.quota.iter().enumerate().take(4) {
-            let r = Rect::new(x + 108.0 + i as f32 * 138.0, y, 122.0, 40.0);
+            let top = y + 36.0 + i as f32 * 46.0;
             let who = if q.gemini { "Gemini" } else { "Claude/GPT" };
             let span = if q.week { t("hafta") } else { t("5 sa") };
-            self.text(&format!("{who} {span}"), &self.fonts.tiny, Rect::new(r.x, r.y, 90.0, 15.0), look.text, f);
+            self.text(&format!("{who} {span}"), &self.fonts.small, Rect::new(x, top, w - 40.0, 18.0), look.text, f);
             let left = percent(f32::from(q.left));
-            self.text(&left, &self.fonts.small_right, Rect::new(r.x + r.w - 40.0, r.y, 40.0, 15.0), look.text, f);
-            let rail = Rect::new(r.x, r.y + 19.0, r.w, 4.0);
+            self.text(&left, &self.fonts.small_right, Rect::new(x + w - 40.0, top, 40.0, 18.0), look.text, f);
+            let rail = Rect::new(x, top + 21.0, w, 4.0);
             self.fill(rail, 2.0, look.rail, f);
             let c = if q.left <= 15 { DANGER } else { self.accent(v, 0.55) };
             self.fill(Rect::new(rail.x, rail.y, rail.w * f32::from(q.left) / 100.0, rail.h), 2.0, c, f);
             let when = claude::sure::span(q.resets.saturating_sub(now), english());
             let when = format!("{} {when}", t("yenilenmeye"));
-            self.text(&when, &self.fonts.tiny, Rect::new(r.x, r.y + 25.0, r.w, 15.0), look.muted, f);
+            self.text(&when, &self.fonts.tiny, Rect::new(x, top + 27.0, w, 16.0), look.muted, f);
         }
     }
 
