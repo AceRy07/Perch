@@ -1809,23 +1809,23 @@ mod tests {
     #[test]
     fn embeds_mentions_forwards_and_markdown_resolve() {
         let mut users = HashMap::new();
-        users.insert("111".into(), Some("Einarr".into()));
+        users.insert("111".into(), Some("Erin".into()));
         let mut channels = HashMap::new();
-        channels.insert("222".into(), Some(("⚔️·War Room".into(), "999".into())));
+        channels.insert("222".into(), Some(("⚔️·Arena".into(), "999".into())));
         channels.insert("5".into(), Some(("logs".into(), "999".into())));
         let mut guilds = HashMap::new();
         guilds.insert("999".into(), "Klan".into());
 
         // ProBot ses kaydı embed'i.
         let probot = parse(
-            r#"{"channel_id":"5","title":"ProBot (#logs)","message":{"author":{"id":"282859044593598464","username":"ProBot"},"content":"","embeds":[{"description":"<@111> joined voice channel <#222>"}]}}"#,
+            r#"{"channel_id":"5","title":"ProBot (#logs)","message":{"author":{"id":"100000000000000001","username":"ProBot"},"content":"","embeds":[{"description":"<@111> joined voice channel <#222>"}]}}"#,
         );
         let p = parse_pending(&probot).unwrap();
         assert_eq!(p.user_ids, ["111"]);
         assert_eq!(p.channel_ids, ["222"]);
         let resolved = finalize_pending(p, &users, &channels, &guilds);
         assert_eq!(resolved.author, "ProBot");
-        assert_eq!(resolved.text, "@Einarr joined voice channel #⚔️·War Room");
+        assert_eq!(resolved.text, "@Erin joined voice channel #⚔️·Arena");
         assert_eq!(resolved.place(), "#logs · Klan");
 
         // embeds[0].author.name, markdown bağlantı, eğik çizgi komutu ve zaman damgası.
@@ -1844,7 +1844,7 @@ mod tests {
         );
         let f = finalize_pending(parse_pending(&fwd).unwrap(), &users, &channels, &guilds);
         assert_eq!(f.author, "Sunucu Takma");
-        assert_eq!(f.text, "iletildi @Einarr");
+        assert_eq!(f.text, "iletildi @Erin");
 
         // Yazar başlığındaki kanal parantezi temizlenir.
         assert_eq!(clean_notification_title("ProBot (#logs)"), "ProBot");
@@ -1998,7 +1998,7 @@ mod tests {
                             h,
                             FRAME,
                             &format!(
-                                r#"{{"cmd":"GET_CHANNELS","nonce":"{nonce}","data":{{"channels":[{{"id":"200","name":"⚔️·War Room","type":2,"position":1}},{{"id":"100","name":"Sohbet","type":2,"position":0}},{{"id":"500","name":"logs","type":0,"position":0}}]}}}}"#
+                                r#"{{"cmd":"GET_CHANNELS","nonce":"{nonce}","data":{{"channels":[{{"id":"200","name":"⚔️·Arena","type":2,"position":1}},{{"id":"100","name":"Sohbet","type":2,"position":0}},{{"id":"500","name":"logs","type":0,"position":0}}]}}}}"#
                             ),
                         );
                     }
@@ -2006,10 +2006,10 @@ mod tests {
                         let cid = text(&args, "channel_id");
                         let reply = match cid.as_str() {
                             "100" => format!(
-                                r#"{{"cmd":"GET_CHANNEL","nonce":"{nonce}","data":{{"id":"100","name":"Sohbet","type":2,"guild_id":"999","voice_states":[{{"user":{{"id":"111","username":"einarr","global_name":"Einarr"}},"voice_state":{{}}}}]}}}}"#
+                                r#"{{"cmd":"GET_CHANNEL","nonce":"{nonce}","data":{{"id":"100","name":"Sohbet","type":2,"guild_id":"999","voice_states":[{{"user":{{"id":"111","username":"erin","global_name":"Erin"}},"voice_state":{{}}}}]}}}}"#
                             ),
                             "200" => format!(
-                                r#"{{"cmd":"GET_CHANNEL","nonce":"{nonce}","data":{{"id":"200","name":"⚔️·War Room","type":2,"guild_id":"999","voice_states":[]}}}}"#
+                                r#"{{"cmd":"GET_CHANNEL","nonce":"{nonce}","data":{{"id":"200","name":"⚔️·Arena","type":2,"guild_id":"999","voice_states":[]}}}}"#
                             ),
                             _ => format!(
                                 r#"{{"cmd":"GET_CHANNEL","nonce":"{nonce}","data":{{"id":"{cid}","name":"logs","type":0,"guild_id":"999"}}}}"#
@@ -2040,7 +2040,7 @@ mod tests {
                             h,
                             FRAME,
                             &format!(
-                                r#"{{"cmd":"GET_USER","nonce":"{nonce}","data":{{"id":"{uid}","username":"einarr","global_name":"Einarr"}}}}"#
+                                r#"{{"cmd":"GET_USER","nonce":"{nonce}","data":{{"id":"{uid}","username":"erin","global_name":"Erin"}}}}"#
                             ),
                         );
                     }
@@ -2102,7 +2102,7 @@ mod tests {
                         }
                     }
                     News::Message(m) => {
-                        if m.author == "ProBot" && m.text == "@Einarr joined voice channel #⚔️·War Room" && m.place() == "#logs · Klan" {
+                        if m.author == "ProBot" && m.text == "@Erin joined voice channel #⚔️·Arena" && m.place() == "#logs · Klan" {
                             got_msg = true;
                         }
                     }

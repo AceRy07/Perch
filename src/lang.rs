@@ -387,6 +387,7 @@ const TABLE: &[(&str, &str)] = &[
     ("Kanallar", "Channels"),
     ("Ekle", "Add"),
     ("Kısayollar", "Shortcuts"),
+    ("Kalan limiti göstermek için Prism sayaçları gerekir.", "Remaining limits need the Prism meters."),
     ("hafta", "week"),
     ("5 sa", "5h"),
     ("Limit bilgisi yok. Bu hesapta Code konuşması açınca gelir.", "No limit data yet. It appears after you open a Code chat in this account."),

@@ -29,6 +29,8 @@ While it is a line it uses no measurable processor time.
 | **Send to phone**<br>Scan the code, take your files. | **Discord**<br>Voice channel, mic and messages. |
 | ![Tools](docs/tools.png) | ![Home](docs/panel.png) |
 | **Tools**<br>Timer, to-do list, screen capture. | **Home**<br>Music, volume, apps and desktops. |
+| ![Shortcuts](docs/shortcuts.png) | ![Claude accounts](docs/claude.png) |
+| **Shortcuts**<br>Apps and sites one click away. | **Claude**<br>Limits and recent chats per account, plus Antigravity. |
 
 ## What it does
 
@@ -106,7 +108,7 @@ a brand is one function in [`src/devices.rs`](src/devices.rs).
 
 ## Privacy
 
-Perch goes online for three things only, and only if you set them up: sending your
+Perch itself goes online for three things only, and only if you set them up: sending your
 finished lessons to your own Notion, watching your inbox for verification
 codes, and getting permission from Discord. After that it only talks to the
 Discord app on your PC, and messages and profile pictures stay in memory, never saved. The inbox is opened read-only over an encrypted connection straight to
@@ -115,6 +117,8 @@ the app password are kept in Windows Credential Manager. What it keeps stays in 
 list of file names for search, screen time, the shelf, and the last things you
 opened. If the bar crashes it notes the cause there too (`cokme.txt`, `cokme.dmp`)
 and sends it nowhere. Delete the folder and it is all gone.
+With Antigravity installed, opening the Claude page runs its own `agy usage`
+command, which asks Google for your quota.
 
 ## Good to know
 

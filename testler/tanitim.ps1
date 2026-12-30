@@ -14,7 +14,7 @@ foreach ($dil in 'en', 'tr') {
   $env:PERCH_DIL = $dil; cmd /c "cargo test renders_every_mode 2>&1" | Select-String 'test result'
   $ek = if ($dil -eq 'tr') { '-tr' } else { '' }
   Resim "panel$ek.png" 1600 840 @(, @('3-panel', 0, 0, 1600, 840, 0, 1600, 840))
-  foreach ($r in @(@('features', '51-ozellikler'), @('phone', '40-telefon'), @('discord', '49-discord-ses'), @('focus', '24-odak'), @('tools', '21-araclar'))) {
+  foreach ($r in @(@('features', '51-ozellikler'), @('phone', '40-telefon'), @('discord', '49-discord-ses'), @('focus', '24-odak'), @('tools', '21-araclar'), @('shortcuts', '56-kisayollar'), @('claude', '57-claude'))) {
     Resim "$($r[0])$ek.png" 1600 840 @(, @($r[1], 0, 0, 1600, 840, 0, 1600, 840))
   }
   if ($dil -eq 'en') {

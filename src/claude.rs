@@ -35,6 +35,8 @@ pub struct Account {
     /// Limitlerin yazıldığı an; 0 ise hiç yazılmamış.
     pub at: u64,
     pub sessions: Vec<Session>,
+    /// Limitleri yazan Prism bu bilgisayarda var mı.
+    pub meters: bool,
 }
 
 pub fn now_ms() -> u64 {
@@ -107,13 +109,13 @@ fn sessions(dirs: &[PathBuf]) -> Vec<Session> {
         json_files(&d.join("claude-code-sessions"), 3, &mut files);
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));
+    // Dosyalar büyük olabilir: yeterli sayıda konuşma bulununca okumayı bırakır.
     let mut out: Vec<Session> = files
         .iter()
-        .take(SESSIONS * 4)
         .filter_map(|f| session(&std::fs::read_to_string(&f.1).ok()?))
+        .take(SESSIONS)
         .collect();
     out.sort_by(|a, b| b.at.cmp(&a.at));
-    out.truncate(SESSIONS);
     out
 }
 
@@ -153,7 +155,7 @@ pub fn accounts() -> Vec<Account> {
             let text = std::fs::read_to_string(usage.join(format!("{name}.json"))).unwrap_or_default();
             let (at, limits) = limits(&text);
             let sessions = sessions(&dirs);
-            Account { name, limits, at, sessions }
+            Account { name, limits, at, sessions, meters: usage.parent().is_some_and(Path::is_dir) }
         })
         // Claude hiç kurulu değilse sayfa da düğmesi de görünmez.
         .filter(|a| a.name != MAIN || a.at > 0 || !a.sessions.is_empty())

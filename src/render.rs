@@ -1868,7 +1868,12 @@ impl Renderer {
             let mut top = y + 36.0;
             if a.limits.is_empty() {
                 let r = Rect::new(cx, top, w, 80.0);
-                self.text(t("Limit bilgisi yok. Bu hesapta Code konuşması açınca gelir."), &self.fonts.note, r, look.muted, f);
+                let why = if a.meters {
+                    t("Limit bilgisi yok. Bu hesapta Code konuşması açınca gelir.")
+                } else {
+                    t("Kalan limiti göstermek için Prism sayaçları gerekir.")
+                };
+                self.text(why, &self.fonts.note, r, look.muted, f);
                 top += 92.0;
             }
             for l in &a.limits {
@@ -3985,7 +3990,7 @@ mod tests {
         let rooms = vec![
             discord::Room { id: "5".into(), guild_id: "8".into(), name: pick("Sohbet", "Lounge"), people: 3 },
             discord::Room { id: "6".into(), guild_id: "8".into(), name: pick("Oyun Odası", "Game Room"), people: 0 },
-            discord::Room { id: "12".into(), guild_id: "9".into(), name: "⚔️·War Room".into(), people: 5 },
+            discord::Room { id: "12".into(), guild_id: "9".into(), name: "⚔️·Arena".into(), people: 5 },
             discord::Room { id: "13".into(), guild_id: "9".into(), name: "AFK".into(), people: 1 },
         ];
         let voice = discord::Voice { id: "5".into(), name: pick("Sohbet", "Lounge"), guild: pick("Örnek Sunucu", "Sample Server"), people };
@@ -4034,7 +4039,7 @@ mod tests {
             pin("Explorer", &format!(r"{windir}\explorer.exe")),
             pin("claude.ai", "https://claude.ai"),
             pin(&pick("Ses ayarları", "Sound settings"), "ms-settings:sound"),
-            pin("A very long application name here", r"C:\none\x.exe"),
+            pin("github.com", "https://github.com"),
         ];
         let now = claude::now_ms();
         let limit = |week, used, hours: u64| claude::Limit { week, used, resets: now + hours * 3_600_000 + 600_000 };
@@ -4044,12 +4049,14 @@ mod tests {
                 name: claude::MAIN.into(),
                 limits: vec![limit(false, 42, 1), limit(true, 6, 163)],
                 at: now,
+                meters: true,
                 sessions: (1..6).map(|i| talk(format!("{} {i}", pick("Örnek konuşma, oldukça uzun bir başlık", "Sample chat with a rather long title")), "Project", i * 47)).collect(),
             },
             claude::Account {
                 name: "Work".into(),
                 limits: vec![limit(false, 91, 3), limit(true, 70, 40)],
                 at: now,
+                meters: true,
                 sessions: vec![talk(pick("Rapor taslağı", "Report draft"), "docs", 1500)],
             },
             claude::Account { name: "Side".into(), ..Default::default() },

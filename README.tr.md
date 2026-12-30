@@ -27,6 +27,8 @@ halindeyken ölçülebilir bir işlemci yükü yok.
 | **Telefona gönder**<br>Kodu okut, dosyanı al. | **Discord**<br>Ses kanalı, mikrofon ve mesajlar. |
 | ![Araçlar](docs/tools-tr.png) | ![Ana sayfa](docs/panel-tr.png) |
 | **Araçlar**<br>Zamanlayıcı, yapılacaklar, ekran yakalama. | **Ana sayfa**<br>Müzik, ses, uygulamalar ve masaüstleri. |
+| ![Kısayollar](docs/shortcuts-tr.png) | ![Claude hesapları](docs/claude-tr.png) |
+| **Kısayollar**<br>Programlar ve siteler tek tıkla. | **Claude**<br>Hesap başına limit ve son konuşmalar, bir de Antigravity. |
 
 ## Neler yapar
 
@@ -90,7 +92,7 @@ cihazları hiçbir uygulama gösteremez.
 
 ## Gizlilik
 
-Perch internete üç şey için, onlar da sen bağlarsan çıkar: biten derslerini
+Perch internete kendisi üç şey için, onlar da sen bağlarsan çıkar: biten derslerini
 kendi Notion'una yazmak, gelen kutunda doğrulama kodu beklemek ve Discord'dan izin
 almak. İzinden sonra yalnızca bilgisayarındaki Discord uygulamasıyla konuşur,
 mesajlar ve profil resimleri bellekte durur, kaydedilmez. Posta kutusu
@@ -98,6 +100,8 @@ salt okunur açılır, bağlantı şifrelidir ve doğrudan posta sağlayıcına 
 mailler bellekte taranır, kaydedilmez. Anahtar ve uygulama şifresi Windows
 Kimlik Bilgisi Yöneticisi'nde durur. Ayarlar, arama için dosya adları, ekran süresi, raf ve
 son açtıkların yalnızca kendi klasöründe durur.
+Antigravity kuruluysa Claude sayfasını açtığında onun `agy usage` komutu
+çalıştırılır; bu komut kotayı Google'dan sorar.
 Bar çökerse nedenini aynı klasöre yazar (`cokme.txt`, `cokme.dmp`); hiçbir yere göndermez.
 
 ## Klasörler
