@@ -98,6 +98,16 @@ pub enum Action {
     /// Ses kanalından çıkar.
     DiscordLeave,
     DiscordBack,
+    /// Ses kanalları listesini açar veya kapatır.
+    DiscordChannels,
+    /// Sunucu seçme alt sayfasını açar veya kapatır.
+    DiscordServersPage,
+    /// Listedeki sunucuyu seçer veya kaldırır.
+    DiscordServer(usize),
+    /// Seçili ses kanalına geçer.
+    DiscordJoin(usize),
+    /// Sesteki kişiyi ne kadar duyduğun.
+    PersonVolume(usize),
     /// Mesajın kanalını Discord'da açar.
     DiscordMessage(usize),
     DiscordClear,
@@ -302,6 +312,16 @@ pub struct View<'a> {
     pub mail: &'a mail::Status,
     pub mail_open: bool,
     pub discord: &'a discord::Status,
+    /// Discord kullanıcı avatarları (kimlik -> 64×64 kare kapak).
+    pub discord_avatars: &'a HashMap<String, Arc<Cover>>,
+    /// Ses kanalları gösterilen sunucu kimlikleri.
+    pub discord_servers: &'a [String],
+    /// Ses kanalındayken kanal listesi mi gösteriliyor.
+    pub discord_channels: bool,
+    /// Sunucu seçme alt sayfası açık mı.
+    pub discord_servers_open: bool,
+    /// Kanal veya sunucu listesinin kaydırması.
+    pub discord_scroll: usize,
     /// Son mesajlar ve günün kaçıncı saniyesinde geldikleri.
     pub messages: &'a [(discord::Message, u32)],
     pub unread: bool,
@@ -351,6 +371,8 @@ pub struct View<'a> {
     pub blocked: Option<&'a str>,
     /// Şeritte cevap bekleyen soru ve iki düğmesi.
     pub ask: Option<(&'a str, &'a str, &'a str)>,
+    /// Şeritteki gelen mesajın yazarı (kimlik, ad).
+    pub ask_face: Option<(&'a str, &'a str)>,
     /// Ders planının yazma kutusu ve düzenlenen görev.
     pub draft: &'a str,
     pub editing: Option<usize>,
@@ -396,8 +418,10 @@ const MIC: &str = "\u{E720}";
 const EARS: &str = "\u{E7F6}";
 const CHAT: &str = "\u{E8BD}";
 const HANGUP: &str = "\u{E778}";
-/// Discord sayfasında sığan mesaj ve kişi.
+/// Discord sayfasında sığan mesaj, kişi, kanal ve sunucu satırları.
 pub const MESSAGE_ROWS: usize = 6;
+pub const CHANNEL_ROWS: usize = 9;
+pub const SERVER_ROWS: usize = 9;
 const PEOPLE_ROWS: usize = 7;
 /// Konuşan kişinin rengi.
 const TALK: [f32; 4] = [0.20, 0.78, 0.45, 1.0];
@@ -479,6 +503,7 @@ pub struct Renderer {
     write: IDWriteFactory,
     icons: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
     cover: RefCell<Option<(Arc<Cover>, ID2D1Bitmap)>>,
+    avatars: RefCell<HashMap<String, (Arc<Cover>, ID2D1Bitmap)>>,
     look: Cell<Look>,
     backdrop: RefCell<Option<ID2D1Bitmap>>,
 }
@@ -574,6 +599,7 @@ impl Renderer {
                 write,
                 icons: RefCell::default(),
                 cover: RefCell::default(),
+                avatars: RefCell::default(),
                 look: Cell::new(Look::DARK),
                 backdrop: RefCell::default(),
             })
@@ -894,8 +920,14 @@ impl Renderer {
             let look = self.look.get();
             // İki satırlı olan gelen mesajdır: üstte kimden, altta ne yazdığı.
             let lines = text.split_once('\n');
-            let glyph = if lines.is_some() { CHAT } else { FLAG };
-            self.text(glyph, &self.fonts.icon, Rect::new(x + 10.0, y, 28.0, 40.0), self.accent(v, 0.55), f);
+            if let (Some(_), Some((uid, name))) = (lines, v.ask_face)
+                && v.discord_avatars.contains_key(uid)
+            {
+                self.avatar(uid, name, Rect::new(x + 10.0, y + 6.0, 28.0, 28.0), false, v);
+            } else {
+                let glyph = if lines.is_some() { CHAT } else { FLAG };
+                self.text(glyph, &self.fonts.icon, Rect::new(x + 10.0, y, 28.0, 40.0), self.accent(v, 0.55), f);
+            }
             if let Some((who, what)) = lines {
                 self.text(who, &self.fonts.tiny, Rect::new(x + 46.0, y + 3.0, 280.0, 15.0), look.muted, f);
                 self.text(what, &self.fonts.body, Rect::new(x + 46.0, y + 17.0, 280.0, 20.0), look.text, f);
@@ -1323,8 +1355,13 @@ impl Renderer {
                 let more = t("Pencere üç dakika bekler. İzin verince burası kendiliğinden açılır.");
                 self.text(more, &self.fonts.center, Rect { y: r.y + 34.0, h: 22.0, ..r }, look.muted, f);
             }
+            Phase::On if v.discord_servers_open => self.discord_servers(v, hits),
             Phase::Away | Phase::On | Phase::Lapsed => {
-                self.voice(v, hits);
+                if showing_discord_channels(v.discord, v.discord_servers, v.discord_channels) {
+                    self.voice_channels(v, hits);
+                } else {
+                    self.voice(v, hits);
+                }
                 self.messages(v, hits);
             }
         }
@@ -1334,14 +1371,26 @@ impl Renderer {
         use discord::Phase;
         let (x, y, w, f) = (30.0, v.shape.y + 14.0, 340.0, v.fade);
         let (look, d) = (self.look.get(), v.discord);
-        self.text(t("Ses kanalı"), &self.fonts.header, Rect::new(x, y, 180.0, 26.0), look.muted, f);
-        self.pill(t("Bağlantıyı kes"), Action::DiscordUnlink, false, Rect::new(x + w - 112.0, y, 112.0, 26.0), v, hits);
-        let middle = Rect::new(x, y + 118.0, w, 24.0);
+        let unlink = Rect::new(x + w - 98.0, y, 98.0, 26.0);
+        self.pill(t("Bağlantıyı kes"), Action::DiscordUnlink, false, unlink, v, hits);
+        let title_w = if d.phase == Phase::On && !d.no_voice {
+            let extra = Rect::new(unlink.x - 82.0, y, 76.0, 26.0);
+            if d.voice.is_some() {
+                self.pill(t("Kanallar"), Action::DiscordChannels, false, extra, v, hits);
+            } else {
+                self.pill(t("Sunucular"), Action::DiscordServersPage, false, extra, v, hits);
+            }
+            extra.x - x - 6.0
+        } else {
+            unlink.x - x - 6.0
+        };
+        self.text(t("Ses kanalı"), &self.fonts.header, Rect::new(x, y, title_w, 26.0), look.muted, f);
+        let middle = Rect::new(x, y + 112.0, w, 24.0);
         let say = |s: &str| self.text(s, &self.fonts.center, middle, look.muted, f);
         match d.phase {
             Phase::Lapsed => {
                 say(t("Discord izninin süresi doldu."));
-                let r = Rect::new(x + 90.0, y + 152.0, 160.0, 34.0);
+                let r = Rect::new(x + 90.0, y + 148.0, 160.0, 34.0);
                 return self.pill(t("Yeniden izin ver"), Action::DiscordAgain, true, r, v, hits);
             }
             Phase::Away if d.fail == Some(discord::Fail::Offline) => {
@@ -1352,11 +1401,17 @@ impl Renderer {
         }
         let buttons = y + 284.0;
         let Some(voice) = &d.voice else {
-            say(t(if d.no_voice { "Discord ses bilgisini vermedi." } else { "Şu an bir ses kanalında değilsin." }));
+            say(if d.no_voice { t("Discord ses bilgisini vermedi.") } else { t("Şu an bir ses kanalında değilsin.") });
+            let mut next_y = y + 146.0;
             if let Some((_, name)) = &d.last {
                 let name = if name.is_empty() { t("Özel arama") } else { name };
-                let r = Rect::new(x + 60.0, y + 152.0, 220.0, 34.0);
+                let r = Rect::new(x + 60.0, next_y, 220.0, 32.0);
                 self.pill(&format!("{} {name}", t("Geri dön:")), Action::DiscordBack, true, r, v, hits);
+                next_y += 40.0;
+            }
+            if !d.no_voice {
+                let r = Rect::new(x + 90.0, next_y, 160.0, 32.0);
+                self.pill(t("Sunucu seç"), Action::DiscordServersPage, d.last.is_none(), r, v, hits);
             }
             return self.talk(v, x + 136.0, buttons, 36.0, hits);
         };
@@ -1370,18 +1425,26 @@ impl Renderer {
         for (i, p) in voice.people.iter().take(shown).enumerate() {
             let top = y + 78.0 + i as f32 * 28.0;
             let face = Rect::new(x + 2.0, top + 2.0, 24.0, 24.0);
-            if p.speaking {
-                let ring = Rect::new(face.x - 2.0, face.y - 2.0, 28.0, 28.0);
-                self.fill(ring, 14.0, TALK, f);
-            }
-            self.fill(face, 12.0, face_color(&p.id), f);
-            let first: String = p.name.chars().next().into_iter().flat_map(char::to_uppercase).collect();
-            self.text(&first, &self.fonts.center, face, [1.0; 4], f);
+            self.avatar(&p.id, &p.name, face, p.speaking, v);
             let quiet = p.mute || p.deaf;
             let c = if quiet && !p.speaking { look.muted } else { look.text };
-            self.text(&p.name, &self.fonts.body, Rect::new(x + 36.0, top, w - 96.0, 28.0), c, f);
+            self.text(&p.name, &self.fonts.body, Rect::new(x + 36.0, top, 146.0, 28.0), c, f);
+            let action = Action::PersonVolume(i);
+            let rail = Rect::new(x + 192.0, top + 12.0, 84.0, 4.0);
+            let mine = p.id == v.discord.me;
+            let near = !mine && v.hover == Some(action);
+            if !mine {
+                self.slider(rail, p.volume as f32 / 200.0, near, v);
+                let area = Rect::new(rail.x - 8.0, top, rail.w + 16.0, 28.0);
+                hits.push(Hit { area, track: rail, action });
+            }
+            if near {
+                let percent = format!("%{}", p.volume);
+                let r = Rect::new(rail.x + rail.w + 2.0, top, 34.0, 28.0);
+                self.text(&percent, &self.fonts.small_right, r, look.muted, f);
+            }
             for (glyph, left) in [(MIC, 44.0), (EARS, 22.0)] {
-                if (glyph == MIC && quiet) || (glyph == EARS && p.deaf) {
+                if !near && ((glyph == MIC && quiet) || (glyph == EARS && p.deaf)) {
                     let r = Rect::new(x + w - left, top, 20.0, 28.0);
                     self.text(glyph, &self.fonts.icon_small, r, DANGER, f);
                     self.strike(r.x + 10.0, top + 14.0, 6.0, f);
@@ -1394,6 +1457,120 @@ impl Renderer {
         }
         self.talk(v, x + 100.0, buttons, 36.0, hits);
         self.button(HANGUP, Action::DiscordLeave, x + 208.0, buttons, v, DANGER, hits);
+    }
+
+    fn voice_channels(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 340.0, v.fade);
+        let (look, d) = (self.look.get(), v.discord);
+        let unlink = Rect::new(x + w - 98.0, y, 98.0, 26.0);
+        let servers = Rect::new(unlink.x - 82.0, y, 76.0, 26.0);
+        self.pill(t("Bağlantıyı kes"), Action::DiscordUnlink, false, unlink, v, hits);
+        self.pill(t("Sunucular"), Action::DiscordServersPage, false, servers, v, hits);
+        let title_w = if d.voice.is_some() {
+            let back = Rect::new(servers.x - 58.0, y, 52.0, 26.0);
+            self.pill(t("Geri"), Action::DiscordChannels, false, back, v, hits);
+            back.x - x - 6.0
+        } else {
+            servers.x - x - 6.0
+        };
+        self.text(t("Kanallar"), &self.fonts.header, Rect::new(x, y, title_w, 26.0), look.muted, f);
+
+        let buttons = y + 284.0;
+        if v.discord_servers.is_empty() {
+            let note = Rect::new(x + 6.0, y + 104.0, w - 12.0, 38.0);
+            self.fitted(t("Seçtiğin sunucuların ses kanalları solda listelenir."), &self.fonts.fit_strip, note, look.muted, f);
+            let r = Rect::new(x + 90.0, y + 154.0, 160.0, 32.0);
+            self.pill(t("Sunucu seç"), Action::DiscordServersPage, true, r, v, hits);
+        } else {
+            let rows = channel_rows(d);
+            if rows.is_empty() {
+                let msg = if d.guilds.is_empty() { t("Hazırlanıyor…") } else { t("Ses kanalı bulunamadı.") };
+                self.text(msg, &self.fonts.center, Rect::new(x, y + 118.0, w, 24.0), look.muted, f);
+            } else {
+                const ROW: f32 = 26.0;
+                let top = y + 36.0;
+                let from = v.discord_scroll.min(last_scroll(rows.len(), CHANNEL_ROWS));
+                self.bar(rows.len(), CHANNEL_ROWS, from, x + w - 3.0, top, ROW, v);
+                for (n, item) in rows.iter().skip(from).take(CHANNEL_ROWS).enumerate() {
+                    let r = Rect::new(x, top + n as f32 * ROW, w - 8.0, ROW - 2.0);
+                    match item {
+                        ChannelRow::Guild(name) => {
+                            self.text(name, &self.fonts.tiny, Rect::new(r.x + 4.0, r.y + 4.0, r.w - 8.0, 18.0), look.muted, f);
+                        }
+                        ChannelRow::Room(idx, rm) => {
+                            let action = Action::DiscordJoin(*idx);
+                            let here = d.voice.as_ref().is_some_and(|vc| vc.id == rm.id);
+                            if here || v.hover == Some(action) {
+                                self.fill(r, 7.0, if here { look.rail } else { look.faint }, f);
+                            }
+                            let icon_c = if here { self.accent(v, 0.55) } else { look.muted };
+                            self.text(SPEAKER, &self.fonts.icon_small, Rect::new(r.x + 4.0, r.y, 20.0, r.h), icon_c, f);
+                            let name_w = if rm.people > 0 { r.w - 88.0 } else { r.w - 32.0 };
+                            let name_c = if here { self.accent(v, 0.55) } else { look.text };
+                            self.text(&rm.name, &self.fonts.body, Rect::new(r.x + 26.0, r.y, name_w, r.h), name_c, f);
+                            if rm.people > 0 {
+                                let count = format!("{} {}", rm.people, t("kişi"));
+                                let cr = Rect::new(r.x + r.w - 60.0, r.y, 54.0, r.h);
+                                self.text(&count, &self.fonts.small_right, cr, icon_c, f);
+                            }
+                            hits.push(Hit { area: r, track: r, action });
+                        }
+                    }
+                }
+            }
+        }
+
+        if d.voice.is_some() {
+            self.talk(v, x + 100.0, buttons, 36.0, hits);
+            self.button(HANGUP, Action::DiscordLeave, x + 208.0, buttons, v, DANGER, hits);
+        } else if let Some((_, name)) = &d.last {
+            let name = if name.is_empty() { t("Özel arama") } else { name };
+            self.talk(v, x + 8.0, buttons, 36.0, hits);
+            let r = Rect::new(x + 92.0, buttons + 2.0, w - 92.0, 28.0);
+            self.pill(&format!("{} {name}", t("Geri dön:")), Action::DiscordBack, true, r, v, hits);
+        } else {
+            self.talk(v, x + 136.0, buttons, 36.0, hits);
+        }
+    }
+
+    fn discord_servers(&self, v: &View, hits: &mut Vec<Hit>) {
+        let (x, y, w, f) = (30.0, v.shape.y + 14.0, 740.0, v.fade);
+        let look = self.look.get();
+        self.text(t("Sunucular"), &self.fonts.header, Rect::new(x, y, 220.0, 26.0), look.muted, f);
+        self.pill(t("Geri"), Action::DiscordServersPage, false, Rect::new(x + w - 70.0, y, 70.0, 26.0), v, hits);
+        let hint = t("Seçtiğin sunucuların ses kanalları solda listelenir.");
+        self.text(hint, &self.fonts.small, Rect::new(x, y + 30.0, w, 20.0), look.muted, f);
+        if v.discord.guilds.is_empty() {
+            self.text(t("Henüz sunucu bilgisi gelmedi."), &self.fonts.center, Rect::new(x, y + 140.0, w, 24.0), look.muted, f);
+            return;
+        }
+        const ROW: f32 = 28.0;
+        let top = y + 58.0;
+        let total_rows = v.discord.guilds.len().div_ceil(2);
+        let from = v.discord_scroll.min(last_scroll(total_rows, SERVER_ROWS));
+        let col_w = 358.0;
+        self.bar(total_rows, SERVER_ROWS, from, x + w - 3.0, top, ROW, v);
+        for r_idx in 0..SERVER_ROWS {
+            for col in 0..2 {
+                let idx = (from + r_idx) * 2 + col;
+                let Some(g) = v.discord.guilds.get(idx) else { continue };
+                let row = Rect::new(x + col as f32 * (col_w + 12.0), top + r_idx as f32 * ROW, col_w, ROW - 3.0);
+                let action = Action::DiscordServer(idx);
+                let on = v.discord_servers.iter().any(|id| id == &g.id);
+                self.fill(row, 8.0, if v.hover == Some(action) { look.rail } else { look.faint }, f);
+                let check = Rect::new(row.x + 9.0, row.y + 5.5, 14.0, 14.0);
+                if on {
+                    self.fill(check, 4.0, self.accent(v, 0.55), f);
+                    self.text(CHECK, &self.fonts.icon_small, check, look.bg, f);
+                } else {
+                    self.set(look.muted, f);
+                    unsafe { self.canvas().DrawRoundedRectangle(&rounded(check, 4.0), &self.brush, 1.2, None) };
+                }
+                let c = if on { look.text } else { look.muted };
+                self.text(&g.name, &self.fonts.body, Rect::new(row.x + 32.0, row.y, row.w - 42.0, row.h), c, f);
+                hits.push(Hit { area: row, track: row, action });
+            }
+        }
     }
 
     fn messages(&self, v: &View, hits: &mut Vec<Hit>) {
@@ -1421,14 +1598,16 @@ impl Renderer {
             if v.hover == Some(action) {
                 self.fill(r, 8.0, look.faint, f);
             }
-            let author = self.width(&m.author, &self.fonts.header).min(150.0) + 2.0;
-            self.text(&m.author, &self.fonts.header, Rect::new(x, r.y + 4.0, author, 18.0), look.text, f);
-            let place = Rect::new(x + author + 6.0, r.y + 4.0, w - author - 58.0, 18.0);
+            self.avatar(&m.author_id, &m.author, Rect::new(x, r.y + 8.0, 28.0, 28.0), false, v);
+            let (tx, tw) = (x + 36.0, w - 36.0);
+            let author = self.width(&m.author, &self.fonts.header).min(130.0) + 2.0;
+            self.text(&m.author, &self.fonts.header, Rect::new(tx, r.y + 4.0, author, 18.0), look.text, f);
+            let place = Rect::new(tx + author + 6.0, r.y + 4.0, (tw - author - 58.0).max(0.0), 18.0);
             self.text(&m.place(), &self.fonts.tiny, place, look.muted, f);
             let clock = format!("{:02}:{:02}", at / 3600, at / 60 % 60);
             self.text(&clock, &self.fonts.small_right, Rect::new(x + w - 50.0, r.y + 4.0, 36.0, 18.0), look.muted, f);
             let c = if m.media == discord::Media::None { look.text } else { self.accent(v, 0.55) };
-            self.text(&m.line(), &self.fonts.small, Rect::new(x, r.y + 22.0, w - 16.0, 20.0), c, f);
+            self.text(&m.line(), &self.fonts.small, Rect::new(tx, r.y + 22.0, tw - 16.0, 20.0), c, f);
             hits.push(Hit { area: r, track: r, action });
         }
         self.bar(v.messages.len(), MESSAGE_ROWS, from, x + w - 3.0, y + 34.0, 48.0, v);
@@ -2829,6 +3008,38 @@ impl Renderer {
         self.text(NOTE, &self.fonts.icon, r, self.accent(v, 0.55), v.fade);
     }
 
+    /// Discord kullanıcı profil resmi; yoksa renkli daire içinde baş harf.
+    fn avatar(&self, id: &str, name: &str, r: Rect, speaking: bool, v: &View) {
+        let f = v.fade;
+        let radius = r.w / 2.0;
+        if speaking {
+            let ring = Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0);
+            self.fill(ring, radius + 2.0, TALK, f);
+        }
+        if let Some(c) = v.discord_avatars.get(id) {
+            let mut cache = self.avatars.borrow_mut();
+            if cache.len() > 200 {
+                cache.clear();
+            }
+            let need = cache.get(id).is_none_or(|(old, _)| !Arc::ptr_eq(old, c));
+            if need && let Ok(b) = self.bitmap(&c.pixels, cover::AVATAR_SIDE, cover::AVATAR_SIDE) {
+                cache.insert(id.to_string(), (c.clone(), b));
+            }
+            if let Some((_, b)) = cache.get(id) {
+                // Saydam PNG avatarlarda arkadaki yeşil konuşma halkası sızmasın.
+                let mut bg = self.look.get().bg;
+                bg[3] = 1.0;
+                self.fill(r, radius, bg, f);
+                if self.picture(b, cover::AVATAR_SIDE as f32, r, radius, f).is_ok() {
+                    return;
+                }
+            }
+        }
+        self.fill(r, radius, face_color(id), f);
+        let first: String = name.chars().next().into_iter().flat_map(char::to_uppercase).collect();
+        self.text(&first, &self.fonts.center, r, [1.0; 4], f);
+    }
+
     /// 16 piksellik uygulama simgesi. Dosyadan bir kez okunur.
     fn icon(&self, path: &str, x: f32, y: f32, alpha: f32) {
         const SIDE: i32 = 32;
@@ -3045,6 +3256,36 @@ fn blur(px: &[u8], w: usize, h: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+enum ChannelRow<'a> {
+    Guild(&'a str),
+    Room(usize, &'a discord::Room),
+}
+
+fn channel_rows(d: &discord::Status) -> Vec<ChannelRow<'_>> {
+    let mut out = Vec::new();
+    let mut last_gid = "";
+    for (i, rm) in d.rooms.iter().enumerate() {
+        if rm.guild_id != last_gid {
+            let name = d.guilds.iter().find(|g| g.id == rm.guild_id).map_or("", |g| g.name.as_str());
+            if !name.is_empty() {
+                out.push(ChannelRow::Guild(name));
+            }
+            last_gid = &rm.guild_id;
+        }
+        out.push(ChannelRow::Room(i, rm));
+    }
+    out
+}
+
+/// Soldaki sütunda ses kanalları listesi mi görünüyor?
+pub fn showing_discord_channels(d: &discord::Status, servers: &[String], open: bool) -> bool {
+    d.phase == discord::Phase::On && !d.no_voice && (open || (d.voice.is_none() && !servers.is_empty()))
+}
+
+pub fn discord_channel_len(d: &discord::Status, _servers: &[String]) -> usize {
+    channel_rows(d).len()
 }
 
 /// 2613051 -> "2.613.051"
@@ -3393,6 +3634,8 @@ mod tests {
             ("48-discord-izin", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("49-discord-ses", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("50-discord-bos", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("54-discord-kanallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("55-discord-sunucular", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("51-ozellikler", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("51-serit-ses", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
             ("52-serit-ses-muziksiz", Mode::Strip, None, &full, Theme::Purple, calm, None),
@@ -3505,21 +3748,47 @@ mod tests {
         let unmailed = mail::Status { fail: Some(mail::Fail::Password), ..Default::default() };
         let english = english();
         let pick = |tr: &str, en: &str| if english { en } else { tr }.to_string();
-        let someone = |id: &str, name: String, mute, deaf, speaking| discord::Person { id: id.into(), name, mute, deaf, speaking };
+        let someone = |id: &str, name: String, mute, deaf, speaking| discord::Person { id: id.into(), name, mute, deaf, speaking, volume: 100 };
         let mut people = vec![
             someone("1", pick("Örnek Ali", "Sample Alex"), false, false, true),
             someone("2", pick("Örnek Ece", "Sample Erin"), true, false, false),
             someone("3", pick("Örnek Can", "Sample Chris"), true, true, false),
         ];
         people.extend((4..10).map(|i| someone(&i.to_string(), format!("{} {i}", pick("Kişi", "Person")), false, false, false)));
+        let guilds = vec![
+            discord::Guild { id: "8".into(), name: pick("Örnek Sunucu", "Sample Server") },
+            discord::Guild { id: "9".into(), name: pick("Oyun Klanı", "Gaming Clan") },
+            discord::Guild { id: "10".into(), name: pick("Tasarım Ekibi", "Design Team") },
+            discord::Guild { id: "11".into(), name: pick("Ders Çalışma", "Study Group") },
+        ];
+        let rooms = vec![
+            discord::Room { id: "5".into(), guild_id: "8".into(), name: pick("Sohbet", "Lounge"), people: 3 },
+            discord::Room { id: "6".into(), guild_id: "8".into(), name: pick("Oyun Odası", "Game Room"), people: 0 },
+            discord::Room { id: "12".into(), guild_id: "9".into(), name: "⚔️·War Room".into(), people: 5 },
+            discord::Room { id: "13".into(), guild_id: "9".into(), name: "AFK".into(), people: 1 },
+        ];
         let voice = discord::Voice { id: "5".into(), name: pick("Sohbet", "Lounge"), guild: pick("Örnek Sunucu", "Sample Server"), people };
-        let talking = discord::Status { phase: discord::Phase::On, voice: Some(voice), mute: true, ..Default::default() };
-        let alone = discord::Status { phase: discord::Phase::On, last: Some(("5".into(), "Sohbet".into())), ..Default::default() };
+        let talking = discord::Status {
+            phase: discord::Phase::On,
+            voice: Some(voice),
+            mute: true,
+            guilds: guilds.clone(),
+            rooms: rooms.clone(),
+            ..Default::default()
+        };
+        let alone = discord::Status {
+            phase: discord::Phase::On,
+            last: Some(("5".into(), "Sohbet".into())),
+            guilds: guilds.clone(),
+            rooms,
+            ..Default::default()
+        };
         let refused = discord::Status { fail: Some(discord::Fail::Redirect), ..Default::default() };
         let asking = discord::Status { phase: discord::Phase::Asking, ..Default::default() };
         let mail_of = |media, count, text: &str| discord::Message {
             channel_id: "7".into(),
             guild_id: "8".into(),
+            author_id: "2".into(),
             author: pick("Örnek Ece", "Sample Erin"),
             channel: pick("genel", "general"),
             guild: pick("Örnek Sunucu", "Sample Server"),
@@ -3527,6 +3796,21 @@ mod tests {
             count,
             text: text.into(),
         };
+        let avatar_of = |r0: u8, g0: u8, b0: u8| {
+            let s = cover::AVATAR_SIDE as usize;
+            let pixels = (0..s * s)
+                .flat_map(|i| {
+                    let (x, y) = (i % s, i / s);
+                    [b0.saturating_add((x * 2) as u8), g0.saturating_add((y * 2) as u8), r0, 255]
+                })
+                .collect();
+            Arc::new(Cover { pixels })
+        };
+        let mut discord_avatars = HashMap::new();
+        discord_avatars.insert("1".to_string(), avatar_of(220, 80, 90));
+        discord_avatars.insert("2".to_string(), avatar_of(70, 140, 220));
+        let empty_avatars: HashMap<String, Arc<Cover>> = HashMap::new();
+        let selected_servers = vec!["8".to_string(), "9".to_string()];
         let messages: Vec<(discord::Message, u32)> = [
             mail_of(discord::Media::None, 0, &pick("akşam oyuna geliyor musun, saat dokuz gibi toplanırız diye düşündük hepimiz", "game tonight? we were thinking of meeting around nine if you are up for it")),
             mail_of(discord::Media::Image, 3, &pick("böyle oldu", "here is how it went")),
@@ -3604,7 +3888,7 @@ mod tests {
                     "21-araclar" => Tab::Tools,
                     "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" | "36-ada" | "37-ada-gece" | "38-ada-firtina" | "39-ada-ilk" => Tab::Focus,
                     "10-raf" | "11-raf-bos" | "40-telefon" | "41-donustur" => Tab::Shelf,
-                    "47-discord" | "48-discord-izin" | "49-discord-ses" | "50-discord-bos" => Tab::Discord,
+                    "47-discord" | "48-discord-izin" | "49-discord-ses" | "50-discord-bos" | "54-discord-kanallar" | "55-discord-sunucular" => Tab::Discord,
                     "12-tema" | "51-ozellikler" => Tab::Look,
                     _ => Tab::Home,
                 },
@@ -3642,11 +3926,24 @@ mod tests {
                 mail_open: name.contains("-mail"),
                 discord: match name {
                     "48-discord-izin" => &asking,
-                    "49-discord-ses" | "51-serit-ses" | "52-serit-ses-muziksiz" => &talking,
-                    "50-discord-bos" => &alone,
+                    "49-discord-ses" | "51-serit-ses" | "52-serit-ses-muziksiz" | "55-discord-sunucular" => &talking,
+                    "50-discord-bos" | "54-discord-kanallar" => &alone,
                     _ => &refused,
                 },
-                messages: if name == "49-discord-ses" { &messages } else { &[] },
+                discord_avatars: if ["49-discord-ses", "53-mesaj", "54-discord-kanallar"].contains(&name) {
+                    &discord_avatars
+                } else {
+                    &empty_avatars
+                },
+                discord_servers: if ["54-discord-kanallar", "55-discord-sunucular"].contains(&name) {
+                    &selected_servers
+                } else {
+                    &[]
+                },
+                discord_channels: false,
+                discord_servers_open: name == "55-discord-sunucular",
+                discord_scroll: 0,
+                messages: if ["49-discord-ses", "54-discord-kanallar"].contains(&name) { &messages } else { &[] },
                 unread: name == "3-panel",
                 message_popups: name != "50-discord-bos",
                 code: (name == "43-mail-bagli").then_some("482913"),
@@ -3693,6 +3990,7 @@ mod tests {
                     "44-kod" => Some(("GitHub kodu: 048213", t("Kopyala"), t("Kapat"))),
                     _ => None,
                 },
+                ask_face: (name == "53-mesaj").then_some((messages[0].0.author_id.as_str(), messages[0].0.author.as_str())),
                 focus: match name {
                     "24-odak" | "35-atla" | "30-birakma" | "27-kurallar" | "25-cizgi-odak" | "26-serit-odak" => &studying,
                     "23-odak-plan" => &planned,
@@ -3732,8 +4030,13 @@ mod tests {
             assert_eq!(has(Action::Answer(false)), ["28-soru", "44-kod", "53-mesaj"].contains(&name), "{name}");
             assert_eq!(has(Action::DiscordConnect), name == "47-discord", "{name}");
             assert_eq!(has(Action::DiscordLeave) && has(Action::DiscordMessage(5)), name == "49-discord-ses", "{name}");
-            assert_eq!(has(Action::DiscordMic), ["49-discord-ses", "50-discord-bos", "51-serit-ses", "52-serit-ses-muziksiz"].contains(&name), "{name}");
-            assert_eq!(has(Action::DiscordBack), name == "50-discord-bos", "{name}");
+            assert_eq!(has(Action::DiscordChannels), name == "49-discord-ses", "{name}");
+            assert_eq!(has(Action::PersonVolume(0)), name == "49-discord-ses", "{name}");
+            assert_eq!(has(Action::DiscordJoin(0)), name == "54-discord-kanallar", "{name}");
+            assert_eq!(has(Action::DiscordServer(0)), name == "55-discord-sunucular", "{name}");
+            assert_eq!(has(Action::DiscordServersPage), ["50-discord-bos", "54-discord-kanallar", "55-discord-sunucular"].contains(&name), "{name}");
+            assert_eq!(has(Action::DiscordMic), ["49-discord-ses", "50-discord-bos", "54-discord-kanallar", "51-serit-ses", "52-serit-ses-muziksiz"].contains(&name), "{name}");
+            assert_eq!(has(Action::DiscordBack), ["50-discord-bos", "54-discord-kanallar"].contains(&name), "{name}");
             assert_eq!(has(Action::CalendarDay(155_506)), name == "31-takvim", "{name}");
             assert_eq!(has(Action::IslandPage), v.island.is_some() || ["23-odak-plan", "24-odak", "30-birakma", "35-atla"].contains(&name), "{name}");
             assert_eq!((has(Action::MailConnect), has(Action::MailCopy)), (name == "42-mail", name == "43-mail-bagli"), "{name}");

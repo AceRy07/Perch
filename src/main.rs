@@ -57,6 +57,7 @@ use report::{Calendar, Race, Report};
 use rules::{Rules, Verdict};
 use plan::{Timer, Todos};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -104,6 +105,8 @@ const WM_DISCORD: u32 = WM_APP + 15;
 const DISCORD_SITE: &str = "https://discord.com/developers/applications";
 /// Varsa Discord mesajları şeritte görünmez.
 const DISCORD_FILE: &str = "discord-sessiz.txt";
+/// Ses kanalları listelenecek Discord sunucularının kimlikleri.
+const DISCORD_SERVERS_FILE: &str = "discord-sunucular.txt";
 /// Panelde tutulan son mesajlar.
 const MESSAGES: usize = 30;
 /// Discord sayfası açıldıktan sonra kopyalanan gizli anahtar bu süre geçmişe alınmaz.
@@ -327,6 +330,16 @@ struct App {
     discord: discord::Discord,
     discord_status: discord::Status,
     discord_news: Arc<Mutex<Vec<discord::News>>>,
+    /// Kullanıcı profil resimleri, yalnızca bellekte.
+    discord_avatars: HashMap<String, Arc<cover::Cover>>,
+    /// Ses kanalları gösterilen sunucu kimlikleri.
+    discord_servers: Vec<String>,
+    /// Ses kanalındayken kanal listesi mi açık.
+    discord_channels: bool,
+    /// Sunucu seçme alt sayfası açık mı.
+    discord_servers_open: bool,
+    /// Kanal veya sunucu listesinin kaydırma konumu.
+    discord_scroll: usize,
     /// Son mesajlar ve geldikleri saat; yenisi başta, yalnızca bellekte.
     messages: Vec<(discord::Message, u32)>,
     unread: bool,
@@ -421,6 +434,10 @@ impl App {
         let unlisted = if self.rules_open { self.unlisted() } else { Vec::new() };
         let shown = self.asks.first().filter(|a| a.1.is_some());
         let ask = shown.map(|a| (a.0.text(), a.0.buttons()));
+        let ask_face = shown.and_then(|a| match &a.0 {
+            Ask::Message(m, _) => Some((m.author_id.as_str(), m.author.as_str())),
+            _ => None,
+        });
         let blocked = self.blocked.first().map(|(name, n)| format!("{name} {} · {n}", lang::t("kapatıldı")));
         let clips = if self.tab == Tab::Clips { self.clips.shown() } else { Vec::new() };
         let view = View {
@@ -493,6 +510,11 @@ impl App {
             mail_open: self.mail_open,
             code: self.code.as_ref().filter(|c| c.1.elapsed() < CODE_FOR).map(|c| c.0.as_str()),
             discord: &self.discord_status,
+            discord_avatars: &self.discord_avatars,
+            discord_servers: &self.discord_servers,
+            discord_channels: self.discord_channels,
+            discord_servers_open: self.discord_servers_open,
+            discord_scroll: self.discord_scroll,
             messages: &self.messages,
             unread: self.unread,
             message_popups: self.message_popups,
@@ -505,6 +527,7 @@ impl App {
             top_site: sites.first().filter(|s| s.1 >= 60).map(|s| (s.0.as_str(), s.1)),
             blocked: blocked.as_deref(),
             ask: ask.as_ref().map(|(text, (yes, no))| (text.as_str(), *yes, *no)),
+            ask_face,
             clock: plan::second_of_day(),
             effect: self.effect,
             tones: self.tones,
@@ -657,6 +680,7 @@ impl App {
             Tab::Discord => {
                 self.unread = false;
                 self.form[0] = self.discord_id.clone();
+                self.discord.send(discord::Cmd::Refresh);
             }
             Tab::Search => {
                 self.query.clear();
@@ -900,6 +924,9 @@ impl App {
         self.calendar_open = false;
         self.island_open = false;
         self.features_page = false;
+        self.discord_channels = false;
+        self.discord_servers_open = false;
+        self.discord_scroll = 0;
         // Telefon aktarımı panel kapansa da sürer, yalnızca sayfadan çıkılır.
         self.shelf_page = ShelfPage::Files;
         self.close_form();
@@ -1029,6 +1056,10 @@ impl App {
                     if self.discord_status.phase == Phase::Off {
                         self.messages.clear();
                         self.unread = false;
+                        self.discord_avatars.clear();
+                        self.discord_channels = false;
+                        self.discord_servers_open = false;
+                        self.discord_scroll = 0;
                     }
                     // İzin Discord penceresinde verilir; o sırada panel kapanmış olur.
                     if trying && self.mode != Mode::Panel {
@@ -1040,6 +1071,9 @@ impl App {
                     }
                 }
                 discord::News::Message(m) => self.on_message(m),
+                discord::News::Avatar(id, cover) => {
+                    self.discord_avatars.insert(id, cover);
+                }
             }
         }
         if self.anim.is_none() && (self.mode == Mode::Strip || (self.mode == Mode::Panel && self.tab == Tab::Discord)) {
@@ -1585,7 +1619,7 @@ impl App {
     fn on_system(&mut self) {
         let Some(mut new) = self.system_shared.lock().unwrap().take() else { return };
         // Çubuk sürüklenirken eski ses değeri topuzu geri çekmesin.
-        if matches!(self.pressed, Some(Action::MixVolume(_) | Action::SongVolume(_))) {
+        if matches!(self.pressed, Some(Action::MixVolume(_) | Action::SongVolume(_) | Action::PersonVolume(_))) {
             new.mixer = std::mem::take(&mut self.system.mixer);
         }
         self.system = new;
@@ -1649,6 +1683,27 @@ impl App {
                 }
                 return self.redraw();
             }
+            if self.tab == Tab::Discord {
+                if let Some(Action::PersonVolume(i)) = self.hover
+                    && let Some(p) = self.discord_status.voice.as_ref().and_then(|v| v.people.get(i))
+                {
+                    return self.set_person(i, p.volume as f32 + steps.signum() * 10.0);
+                }
+                if self.discord_servers_open && self.discord_status.phase == discord::Phase::On {
+                    let rows = self.discord_status.guilds.len().div_ceil(2);
+                    let last = last_scroll(rows, render::SERVER_ROWS) as i32;
+                    self.discord_scroll = (self.discord_scroll as i32 - steps.signum() as i32 * 2).clamp(0, last) as usize;
+                    return self.redraw();
+                }
+                if at.0 < 385.0
+                    && render::showing_discord_channels(&self.discord_status, &self.discord_servers, self.discord_channels)
+                {
+                    let len = render::discord_channel_len(&self.discord_status, &self.discord_servers);
+                    let last = last_scroll(len, render::CHANNEL_ROWS) as i32;
+                    self.discord_scroll = (self.discord_scroll as i32 - steps.signum() as i32 * 2).clamp(0, last) as usize;
+                    return self.redraw();
+                }
+            }
             let last = match self.tab {
                 Tab::Clips => last_scroll(self.clips.items.len(), clip_rows(self.rows)),
                 Tab::Discord => last_scroll(self.messages.len(), MESSAGE_ROWS),
@@ -1690,6 +1745,17 @@ impl App {
                     self.set_mix(key, v + steps * 0.02);
                 }
             }
+        }
+    }
+
+    /// Sesteki bir kişiyi yalnızca senin duyduğun kadarıyla ayarlar.
+    fn set_person(&mut self, i: usize, value: f32) {
+        let value = value.round().clamp(0.0, 200.0) as u8;
+        let Some(p) = self.discord_status.voice.as_mut().and_then(|v| v.people.get_mut(i)) else { return };
+        if p.volume.abs_diff(value) >= 2 || (value != p.volume && (value == 0 || value == 200)) {
+            p.volume = value;
+            self.discord.send(discord::Cmd::PersonVolume(p.id.clone(), value));
+            self.redraw();
         }
     }
 
@@ -1754,6 +1820,7 @@ impl App {
         match h.action {
             Action::Volume => self.set_volume(h.track.fraction(x)),
             Action::MixVolume(key) | Action::SongVolume(key) => self.set_mix(key, h.track.fraction(x)),
+            Action::PersonVolume(i) => self.set_person(i, h.track.fraction(x) * 200.0),
             Action::Seek => {
                 let dur = self.track.as_ref().map_or(0.0, |t| t.dur);
                 self.seek_preview = Some(h.track.fraction(x) as f64 * dur);
@@ -1815,7 +1882,7 @@ impl App {
                     let _ = self.media.send(Cmd::Seek(p));
                 }
             }
-            Action::Volume | Action::MixVolume(_) | Action::SongVolume(_) => {}
+            Action::Volume | Action::MixVolume(_) | Action::SongVolume(_) | Action::PersonVolume(_) => {}
             Action::Color(theme) if same => {
                 self.theme = theme;
                 settings::save(theme, self.skin, self.effect);
@@ -2013,6 +2080,35 @@ impl App {
             Action::DiscordEars => self.discord.send(discord::Cmd::Ears),
             Action::DiscordLeave => self.discord.send(discord::Cmd::Leave),
             Action::DiscordBack => self.discord.send(discord::Cmd::Back),
+            Action::DiscordChannels => {
+                self.discord_channels = !self.discord_channels;
+                self.discord_scroll = 0;
+            }
+            Action::DiscordServersPage => {
+                self.discord_servers_open = !self.discord_servers_open;
+                self.discord_scroll = 0;
+                if self.discord_servers_open {
+                    self.discord.send(discord::Cmd::Refresh);
+                }
+            }
+            Action::DiscordServer(i) => {
+                if let Some(g) = self.discord_status.guilds.get(i) {
+                    let id = g.id.clone();
+                    match self.discord_servers.iter().position(|x| x == &id) {
+                        Some(pos) => drop(self.discord_servers.remove(pos)),
+                        None => self.discord_servers.push(id),
+                    }
+                    save_discord_servers(&self.discord_servers);
+                    self.discord.send(discord::Cmd::Servers(self.discord_servers.clone()));
+                }
+            }
+            Action::DiscordJoin(i) => {
+                if let Some(room) = self.discord_status.rooms.get(i) {
+                    self.discord.send(discord::Cmd::Join(room.id.clone()));
+                    self.discord_channels = false;
+                    self.discord_scroll = 0;
+                }
+            }
             Action::DiscordClear => self.messages.clear(),
             Action::DiscordPopups => {
                 self.message_popups = !self.message_popups;
@@ -2447,6 +2543,23 @@ fn quit(hwnd: HWND, restore: bool, code: u32) -> ! {
     std::process::abort()
 }
 
+/// Ses kanalları gösterilecek Discord sunucularını diskten okur.
+fn load_discord_servers() -> Vec<String> {
+    let text = std::fs::read_to_string(settings::data_file(DISCORD_SERVERS_FILE)).unwrap_or_default();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let id = line.trim();
+        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+fn save_discord_servers(list: &[String]) {
+    let _ = std::fs::write(settings::data_file(DISCORD_SERVERS_FILE), list.join("\n"));
+}
+
 /// Eski adıyla (PCBar) açılışa eklenmişse kaydı yeni ada taşır.
 fn carry_autostart() {
     let run = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -2735,13 +2848,18 @@ fn main() -> Result<()> {
         };
         let mail = if started.on(Feature::Mail) { mail::start(heard) } else { mail::off() };
 
+        let discord_servers = load_discord_servers();
         let discord_news = Arc::new(Mutex::new(Vec::new()));
         let slot = discord_news.clone();
         let told = move |news| {
             slot.lock().unwrap().push(news);
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_DISCORD, WPARAM(0), LPARAM(0));
         };
-        let discord = if started.on(Feature::Discord) { discord::start(told) } else { discord::off() };
+        let discord = if started.on(Feature::Discord) {
+            discord::start(discord_servers.clone(), told)
+        } else {
+            discord::off()
+        };
 
         let shelf_news = Arc::new(Mutex::new(Vec::new()));
         let slot = shelf_news.clone();
@@ -2871,6 +2989,11 @@ fn main() -> Result<()> {
             discord,
             discord_status: Default::default(),
             discord_news,
+            discord_avatars: HashMap::new(),
+            discord_servers,
+            discord_channels: false,
+            discord_servers_open: false,
+            discord_scroll: 0,
             messages: Vec::new(),
             unread: false,
             message_popups: !settings::data_file(DISCORD_FILE).exists(),
