@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod claude;
+mod quota;
 mod attention;
 mod battery;
 mod blender;
@@ -353,6 +354,9 @@ struct App {
     claude: Vec<claude::Account>,
     claude_news: Arc<Mutex<Option<Vec<claude::Account>>>>,
     claude_open: bool,
+    quota: Vec<quota::Quota>,
+    quota_news: Arc<Mutex<Option<Vec<quota::Quota>>>>,
+    quota_asked: Option<Instant>,
     message_popups: bool,
     /// Yarım kalan formdaki uygulama kimliği; panel kapanınca silinmesin.
     discord_id: String,
@@ -530,6 +534,7 @@ impl App {
             shortcuts: &self.shortcuts.0,
             claude: &self.claude,
             claude_open: self.claude_open,
+            quota: &self.quota,
             message_popups: self.message_popups,
             form: &self.form,
             form_at: self.form_at,
@@ -1785,9 +1790,27 @@ impl App {
         });
     }
 
+    /// `agy usage` birkaç saniye sürer; dakikada bir defadan sık sorulmaz.
+    fn read_quota(&mut self) {
+        if self.quota_asked.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        self.quota_asked = Some(Instant::now());
+        let slot = self.quota_news.clone();
+        let target = self.hwnd.0 as isize;
+        std::thread::spawn(move || unsafe {
+            *slot.lock().unwrap() = Some(quota::read());
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_CLAUDE, WPARAM(0), LPARAM(0));
+        });
+    }
+
     fn on_claude(&mut self) {
-        let Some(new) = self.claude_news.lock().unwrap().take() else { return };
-        self.claude = new;
+        if let Some(new) = self.quota_news.lock().unwrap().take() {
+            self.quota = new;
+        }
+        if let Some(new) = self.claude_news.lock().unwrap().take() {
+            self.claude = new;
+        }
         if self.anim.is_none() && self.mode == Mode::Panel && self.tab == Tab::Apps {
             self.redraw();
         }
@@ -2183,6 +2206,7 @@ impl App {
                 self.claude_open = !self.claude_open;
                 if self.claude_open {
                     self.read_claude();
+                    self.read_quota();
                 }
             }
             Action::ClaudeOpen(i) => return self.open_claude(i),
@@ -3096,6 +3120,9 @@ fn main() -> Result<()> {
             claude: Vec::new(),
             claude_news: Arc::default(),
             claude_open: false,
+            quota: Vec::new(),
+            quota_news: Arc::default(),
+            quota_asked: None,
             shortcuts: Shortcuts::parse(&std::fs::read_to_string(settings::data_file(SHORTCUT_FILE)).unwrap_or_default()),
             message_popups: !settings::data_file(DISCORD_FILE).exists(),
             discord_id: String::new(),

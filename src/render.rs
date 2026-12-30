@@ -16,6 +16,7 @@ use crate::logic::*;
 use crate::notion::{Fail, Status};
 use crate::mail;
 use crate::phone;
+use crate::quota;
 use crate::plan::{Timer, Todo};
 use crate::report::{Calendar, Race, Report, WEEKS, month_name};
 use crate::rules::{Rules, Verdict, exe_of};
@@ -385,6 +386,8 @@ pub struct View<'a> {
     pub shortcuts: &'a [Shortcut],
     pub claude: &'a [claude::Account],
     pub claude_open: bool,
+    /// Antigravity kotası; kurulu değilse boş.
+    pub quota: &'a [quota::Quota],
     /// Şeritte cevap bekleyen soru ve iki düğmesi.
     pub ask: Option<(&'a str, &'a str, &'a str)>,
     /// Şeritteki gelen mesajın yazarı (kimlik, ad).
@@ -1850,6 +1853,12 @@ impl Renderer {
         let look = self.look.get();
         let now = claude::now_ms();
         self.pill(t("Geri"), Action::ClaudePage, false, Rect::new(x + 670.0, y, 70.0, 26.0), v, hits);
+        // Antigravity kurulu ise kotası en üstte durur, hesaplar onun altından başlar.
+        let y = if v.quota.is_empty() { y } else {
+            self.quota_strip(v, y);
+            y + 48.0
+        };
+        let rows = if v.quota.is_empty() { claude::SESSIONS } else { claude::SESSIONS - 1 };
         for (i, a) in v.claude.iter().enumerate().take(3) {
             let cx = x + i as f32 * COL;
             let w = COL - 16.0;
@@ -1892,7 +1901,7 @@ impl Renderer {
                 let r = Rect::new(cx, top + 4.0, w, 40.0);
                 self.text(t("Code konuşması yok."), &self.fonts.note, r, look.muted, f);
             }
-            for (n, s) in a.sessions.iter().enumerate().take(claude::SESSIONS) {
+            for (n, s) in a.sessions.iter().enumerate().take(rows) {
                 let r = Rect::new(cx, top + n as f32 * 34.0, w, 33.0);
                 self.text(&s.title, &self.fonts.small, Rect::new(r.x, r.y + 1.0, w, 17.0), look.text, f);
                 let ago = claude::sure::span(now.saturating_sub(s.at), english());
@@ -1900,6 +1909,29 @@ impl Renderer {
                 self.text(&under, &self.fonts.tiny, Rect::new(r.x, r.y + 17.0, w, 15.0), look.muted, f);
                 hits.push(Hit { area: r, track: r, action });
             }
+        }
+    }
+
+    /// Antigravity'nin dört kotası yan yana: kalan yüzde ve yenilenme süresi.
+    fn quota_strip(&self, v: &View, y: f32) {
+        let (x, f) = (30.0, v.fade);
+        let look = self.look.get();
+        let now = claude::now_ms();
+        self.text("Antigravity", &self.fonts.header, Rect::new(x, y, 100.0, 26.0), look.muted, f);
+        for (i, q) in v.quota.iter().enumerate().take(4) {
+            let r = Rect::new(x + 108.0 + i as f32 * 138.0, y, 122.0, 40.0);
+            let who = if q.gemini { "Gemini" } else { "Claude/GPT" };
+            let span = if q.week { t("hafta") } else { t("5 sa") };
+            self.text(&format!("{who} {span}"), &self.fonts.tiny, Rect::new(r.x, r.y, 90.0, 15.0), look.text, f);
+            let left = percent(f32::from(q.left));
+            self.text(&left, &self.fonts.small_right, Rect::new(r.x + r.w - 40.0, r.y, 40.0, 15.0), look.text, f);
+            let rail = Rect::new(r.x, r.y + 19.0, r.w, 4.0);
+            self.fill(rail, 2.0, look.rail, f);
+            let c = if q.left <= 15 { DANGER } else { self.accent(v, 0.55) };
+            self.fill(Rect::new(rail.x, rail.y, rail.w * f32::from(q.left) / 100.0, rail.h), 2.0, c, f);
+            let when = claude::sure::span(q.resets.saturating_sub(now), english());
+            let when = format!("{} {when}", t("yenilenmeye"));
+            self.text(&when, &self.fonts.tiny, Rect::new(r.x, r.y + 25.0, r.w, 15.0), look.muted, f);
         }
     }
 
@@ -4022,6 +4054,8 @@ mod tests {
             },
             claude::Account { name: "Side".into(), ..Default::default() },
         ];
+        let quotas = [(true, false, 77), (true, true, 38), (false, false, 9), (false, true, 77)]
+            .map(|(gemini, week, left)| quota::Quota { gemini, week, left, resets: now + 5_000_000 });
         let mut discord_avatars = HashMap::new();
         discord_avatars.insert("1".to_string(), avatar_of(220, 80, 90));
         discord_avatars.insert("2".to_string(), avatar_of(70, 140, 220));
@@ -4165,6 +4199,7 @@ mod tests {
                 shortcuts: if name == "56-kisayollar" { &pins } else { &[] },
                 claude: if name.starts_with("56-") || name == "57-claude" { &accounts } else { &[] },
                 claude_open: name == "57-claude",
+                quota: if name == "57-claude" { &quotas } else { &[] },
                 message_popups: name != "50-discord-bos",
                 code: (name == "43-mail-bagli").then_some("482913"),
                 phone_url: "http://192.168.1.34:51877/kX7mQ2vR9tBnW4sL/",

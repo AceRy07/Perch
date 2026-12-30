@@ -387,6 +387,8 @@ const TABLE: &[(&str, &str)] = &[
     ("Kanallar", "Channels"),
     ("Ekle", "Add"),
     ("Kısayollar", "Shortcuts"),
+    ("hafta", "week"),
+    ("5 sa", "5h"),
     ("Limit bilgisi yok. Bu hesapta Code konuşması açınca gelir.", "No limit data yet. It appears after you open a Code chat in this account."),
     ("Haftalık", "Weekly"),
     ("5 saatlik", "5-hour"),
