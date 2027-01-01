@@ -12,6 +12,8 @@ pub enum Mode {
     Line,
     Strip,
     Panel,
+    /// Yapay zeka kotalarının tek tuşla açılan küçük kartı.
+    Card,
 }
 
 /// Barın ekrandaki şekli (ölçeksiz piksel). `y` üst kenardan boşluktur.
@@ -37,6 +39,7 @@ impl Mode {
             Mode::Line => Shape { w: 160.0, h: 4.0, y: 0.0, r: 2.0 },
             Mode::Strip => Shape { w: 520.0, h: 40.0, y: 6.0, r: 20.0 },
             Mode::Panel => Shape { w: 780.0, h: 248.0 + rows as f32 * ROW_H, y: 6.0, r: 20.0 },
+            Mode::Card => Shape { w: 440.0, h: 196.0, y: 6.0, r: 20.0 },
         }
     }
 }

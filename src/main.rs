@@ -137,9 +137,12 @@ const POINTER_MS: u32 = 50;
 const WAVE_MS: u32 = 31;
 /// Fare şeritten çıktıktan sonra kapanmadan önce beklenen yoklama sayısı.
 const LEAVE_TICKS: u32 = 5;
+/// Fare üstünde değilken kota kartı 8 saniye açık kalır.
+const CARD_TICKS: u32 = 8000 / POINTER_MS;
 const ANIM_SECS: f32 = 0.18;
 const HOTKEY_ESC: i32 = 1;
 const HOTKEY_SEARCH: i32 = 2;
+const HOTKEY_QUOTA: i32 = 3;
 const WM_AGAIN: u32 = WM_APP + 40;
 /// Tıklama ile sürüklemeyi ayıran mesafe.
 const DRAG_FROM: f32 = 7.0;
@@ -302,6 +305,7 @@ struct App {
     phone_skip: Vec<String>,
     converter: convert::Converter,
     convert_pick: String,
+    link: String,
     convert: Option<convert::Status>,
     drop_over: bool,
     clips: Clips,
@@ -499,6 +503,7 @@ impl App {
             phone: &self.phone,
             phone_skip: &self.phone_skip,
             convert_pick: &self.convert_pick,
+            link: &self.link,
             convert: self.convert.as_ref(),
             drop_over: self.drop_over,
             clips: &clips,
@@ -628,9 +633,10 @@ impl App {
             return;
         }
         unsafe {
-            if mode == Mode::Panel {
+            let esc = |m: Mode| matches!(m, Mode::Panel | Mode::Card);
+            if esc(mode) && !esc(self.mode) {
                 let _ = RegisterHotKey(Some(self.hwnd), HOTKEY_ESC, HOT_KEY_MODIFIERS(0), VK_ESCAPE.0 as u32);
-            } else if self.mode == Mode::Panel {
+            } else if !esc(mode) && esc(self.mode) {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ESC);
             }
             if mode == Mode::Line {
@@ -1811,8 +1817,35 @@ impl App {
         if let Some(new) = self.claude_news.lock().unwrap().take() {
             self.claude = new;
         }
-        if self.anim.is_none() && self.mode == Mode::Panel && self.tab == Tab::Apps {
+        let shown = self.mode == Mode::Card || (self.mode == Mode::Panel && self.tab == Tab::Apps);
+        if self.anim.is_none() && shown {
             self.redraw();
+        }
+    }
+
+    /// Kota kartını açar, açıksa kapatır.
+    fn toggle_card(&mut self) {
+        if self.mode == Mode::Card {
+            return self.go(Mode::Line);
+        }
+        self.read_claude();
+        self.read_quota();
+        // Karttan önceki bir tıklama "dışarı tıklandı" sayılıp kartı hemen kapatmasın.
+        for k in [VK_LBUTTON, VK_RBUTTON] {
+            unsafe { GetAsyncKeyState(k.0 as i32) };
+        }
+        self.go(Mode::Card);
+    }
+
+    /// Panodaki YouTube linkini kutuya koyar; yoksa söyler.
+    fn paste_link(&mut self, recipe: convert::Recipe) {
+        match convert::youtube(&clip::read_text(self.hwnd)) {
+            Some(link) => self.link = link,
+            // Süren bir işin durumu ezilmesin.
+            None if !matches!(self.convert, Some(convert::Status { state: convert::State::Running(_), .. })) => {
+                self.convert = Some(convert::Status { file: String::new(), recipe, state: convert::State::NoLink });
+            }
+            None => {}
         }
     }
 
@@ -1938,6 +1971,13 @@ impl App {
             unsafe { SetCapture(self.hwnd) };
             self.down = (x, y);
             self.drag(x, y);
+        } else if self.mode == Mode::Card {
+            // Karta tıklamak ayrıntılı sayfayı açar.
+            self.set_tab(Tab::Apps);
+            if self.tab == Tab::Apps {
+                self.claude_open = true;
+                self.redraw();
+            }
         } else if self.mode != Mode::Panel {
             self.go(Mode::Panel);
         }
@@ -2047,6 +2087,10 @@ impl App {
             }
             Action::ConvertPage => {
                 let open = self.shelf_page != ShelfPage::Convert;
+                // Link zaten kopyalandıysa sayfa dolu kutuyla açılır.
+                if open && let Some(link) = convert::youtube(&clip::read_text(self.hwnd)) {
+                    self.link = link;
+                }
                 self.shelf_page = if open { ShelfPage::Convert } else { ShelfPage::Files };
                 self.scroll = 0;
                 let first = self.shelf.items.iter().find(|p| convert::Kind::of(p).is_some());
@@ -2057,6 +2101,16 @@ impl App {
             Action::ConvertPick(i) => self.convert_pick = self.shelf.items.get(i).cloned().unwrap_or_default(),
             Action::Convert(recipe) => self.converter.convert(self.convert_pick.clone(), recipe),
             Action::ConvertStop => self.converter.cancel(),
+            Action::LinkBox => self.paste_link(convert::Recipe::Mp3),
+            Action::FromLink(recipe) => {
+                if self.link.is_empty() {
+                    self.paste_link(recipe);
+                }
+                if !self.link.is_empty() {
+                    self.converter.convert(self.link.clone(), recipe);
+                }
+            }
+            Action::DownloaderInstall => convert::install_downloader(),
             Action::ConvertShow => {
                 if let Some(convert::Status { state: convert::State::Done(path), .. }) = &self.convert {
                     let item = Item { kind: Kind::File, name: phone::file_name(path), target: path.clone() };
@@ -2469,7 +2523,12 @@ impl App {
             self.redraw();
         }
         self.outside += 1;
-        if clicked || (self.mode == Mode::Strip && self.outside >= LEAVE_TICKS) {
+        let left = match self.mode {
+            Mode::Strip => self.outside >= LEAVE_TICKS,
+            Mode::Card => self.outside >= CARD_TICKS,
+            _ => false,
+        };
+        if clicked || left {
             self.go(Mode::Line);
         }
     }
@@ -2767,6 +2826,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_HOTKEY => with_app(|a| match wp.0 as i32 {
             HOTKEY_SEARCH if a.hidden => {}
             HOTKEY_SEARCH if a.tab != Tab::Search => a.set_tab(Tab::Search),
+            HOTKEY_QUOTA if a.hidden => {}
+            HOTKEY_QUOTA => a.toggle_card(),
             _ => a.go(Mode::Line),
         }),
         WM_CHAR => with_app(|a| a.on_char(wp.0 as u32)),
@@ -3007,6 +3068,8 @@ fn main() -> Result<()> {
         let spotify = RegGetValueW(HKEY_CLASSES_ROOT, w!("spotify"), None, RRF_RT_ANY, None, None, None);
         let search_key = started.on(Feature::Search)
             && RegisterHotKey(Some(hwnd), HOTKEY_SEARCH, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok();
+        // Kota kartı Pause tuşunda; başka program aldıysa sessizce geçilir.
+        let _ = RegisterHotKey(Some(hwnd), HOTKEY_QUOTA, MOD_NOREPEAT, VK_PAUSE.0 as u32);
         let mut app = App {
             hwnd,
             renderer: Renderer::new(scale)?,
@@ -3079,6 +3142,7 @@ fn main() -> Result<()> {
             phone_skip: Vec::new(),
             converter,
             convert_pick: String::new(),
+            link: String::new(),
             convert: None,
             drop_over: false,
             clips: Clips::load(),

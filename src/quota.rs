@@ -55,7 +55,11 @@ fn parse_line(line: &str) -> Option<Quota> {
         return None;
     }
 
-    let resets = parse_iso8601_utc_ms(ts.trim())?;
+    // Kota hiç harcanmamışken yenilenme anı boş gelir; 0 "an yok" demektir.
+    let resets = match ts.trim() {
+        "" if left == 100 => 0,
+        ts => parse_iso8601_utc_ms(ts)?,
+    };
 
     Some(Quota {
         gemini,
@@ -190,6 +194,13 @@ Gemini Models\tFive Hour Limit Remaining\t0%\t2026-12-30T16:10:19Z
                 },
             ]
         );
+    }
+
+    #[test]
+    fn an_untouched_limit_has_no_reset_time() {
+        let got = parse("Gemini Models\tFive Hour Limit Remaining\t100%\t\n");
+        assert_eq!(got, vec![Quota { gemini: true, week: false, left: 100, resets: 0 }]);
+        assert!(parse("Gemini Models\tFive Hour Limit Remaining\t50%\t\n").is_empty());
     }
 
     #[test]

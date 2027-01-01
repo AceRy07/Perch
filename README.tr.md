@@ -47,9 +47,11 @@ halindeyken ölçülebilir bir işlemci yükü yok.
 | **Kısayollar** | Sık kullandığın programlar, dosyalar ve siteler tek tıkla açılır; program zaten açıksa penceresi öne gelir. Aramada raptiyeye basarak ya da kopyaladığın adresi ekleyerek sabitlersin (en çok 18). Claude masaüstü kuruluysa **Claude** sayfası son Code konuşmalarını gösterir; Prism sayaçları açıksa her hesabın kalan 5 saatlik ve haftalık limiti de görünür. Yalnızca bilgisayardaki dosyalar okunur. Antigravity kuruluysa sayfada kendi sütununda onun kotası da görünür (`agy usage` ile). |
 | **Telefona gönder** | QR kodu okut, raftaki dosyaları kendi Wi-Fi ağından indir ya da geri dosya yolla. Dosyalar ağından dışarı çıkmaz. |
 | **Dönüştür** | Video, ses, resim ve GIF; bilgisayarındaki [FFmpeg](https://ffmpeg.org) ile. |
+| **YouTube'dan MP3/MP4** | Linki kopyala, Dönüştür'ü aç ve düğmeye bas. [yt-dlp](https://github.com/yt-dlp/yt-dlp) ve FFmpeg kullanır. Kendi videoların ya da indirme iznin olanlar içindir. |
 | **Blender** | Render sürerken çizgi dolar, bitince haber verir. Pencere açmadan çalışan Blender'ın (örneğin bir yapay zekâ ajanının) projesini, adımını ve süresini gösterir. |
 | **Odak** | Sayaçlı ders planı, günlük rapor ve çalıştıkça büyüyen bir ada. Yasakladığın programları kapatır, bildirimleri susturur; `eklenti` klasöründeki küçük tarayıcı eklentisiyle Instagram ve YouTube Shorts da kapanır. |
 | **Görünüm** | Dört tema, altı renk ve sesle oynayan arka planlar. |
+| **Kota kartı** (Pause tuşu) | Claude ve Antigravity kotalarından kalan, tek küçük kartta. |
 
 ## Kurulum
 

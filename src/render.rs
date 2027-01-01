@@ -135,6 +135,11 @@ pub enum Action {
     ConvertPick(usize),
     Convert(Recipe),
     ConvertStop,
+    /// Panodaki YouTube linkini indirir.
+    FromLink(Recipe),
+    /// Link kutusu: tıklanınca panodaki adres içine yazılır.
+    LinkBox,
+    DownloaderInstall,
     ConvertShow,
     FfmpegInstall,
     Skin(Skin),
@@ -348,6 +353,8 @@ pub struct View<'a> {
     /// Gönderilmeyecek dosyalar.
     pub phone_skip: &'a [String],
     pub convert_pick: &'a str,
+    /// Dönüştür sayfasındaki kutuya yapıştırılan YouTube linki.
+    pub link: &'a str,
     pub convert: Option<&'a convert::Status>,
     pub moving: bool,
     pub drop_over: bool,
@@ -648,6 +655,7 @@ impl Renderer {
                 match v.mode {
                     Mode::Line => {}
                     Mode::Strip => self.strip(v, &mut hits),
+                    Mode::Card => self.card(v),
                     Mode::Panel => {
                         self.canvas().DrawBitmap(
                             &self.layer.GetBitmap()?,
@@ -1847,6 +1855,64 @@ impl Renderer {
     }
 
     /// Her Claude hesabı bir sütun: kalan limit ve son Code konuşmaları.
+    /// Küçük kota kartı: her satırda bir hesap, kalan 5 saatlik ve haftalık yüzde.
+    fn card(&self, v: &View) {
+        let s = v.shape;
+        let (x, y, f) = (s.left() + 20.0, s.y + 10.0, v.fade);
+        let look = self.look.get();
+        let now = claude::now_ms();
+        const COLS: [f32; 2] = [116.0, 264.0];
+        self.text(t("Kota"), &self.fonts.header, Rect::new(x, y, 100.0, 22.0), look.muted, f);
+        for (at, label) in COLS.iter().zip([t("5 saatlik"), t("Haftalık")]) {
+            self.text(label, &self.fonts.tiny, Rect::new(x + at, y + 3.0, 100.0, 16.0), look.muted, f);
+        }
+        // Satır: ad, [5 saatlik, haftalık]; her biri kalan yüzde ve yenilenme anı.
+        let mut rows: Vec<(String, [Option<(u8, u64)>; 2])> = Vec::new();
+        for a in v.claude.iter().take(3) {
+            let name = if a.name == claude::MAIN { "Claude".into() } else { format!("Claude {}", a.name) };
+            let find = |week| {
+                let l = a.limits.iter().find(|l| l.week == week)?;
+                // Yenilenme anı geçtiyse dosyadaki yüzde eskidir.
+                Some((if l.resets <= now { 100 } else { 100 - l.used.min(100) }, l.resets))
+            };
+            rows.push((name, [find(false), find(true)]));
+        }
+        for (gemini, name) in [(true, "Gemini"), (false, "Claude/GPT")] {
+            let find = |week| {
+                let q = v.quota.iter().find(|q| q.gemini == gemini && q.week == week)?;
+                Some((q.left.min(100), q.resets))
+            };
+            let both = [find(false), find(true)];
+            if both.iter().any(Option::is_some) {
+                rows.push((name.into(), both));
+            }
+        }
+        if rows.is_empty() {
+            let r = Rect::new(x, y + 40.0, s.w - 40.0, 20.0);
+            self.text(t("Okunuyor…"), &self.fonts.note, r, look.muted, f);
+        }
+        for (i, (name, cells)) in rows.iter().enumerate().take(5) {
+            let top = y + 30.0 + i as f32 * 31.0;
+            self.text(name, &self.fonts.small, Rect::new(x, top, 112.0, 18.0), look.text, f);
+            for (at, cell) in COLS.iter().zip(cells) {
+                let cx = x + at;
+                let Some((left, resets)) = *cell else {
+                    self.text("–", &self.fonts.small, Rect::new(cx, top, 40.0, 18.0), look.muted, f);
+                    continue;
+                };
+                self.text(&percent(f32::from(left)), &self.fonts.small, Rect::new(cx, top, 44.0, 18.0), look.text, f);
+                if resets > now {
+                    let when = claude::sure::span(resets - now, english());
+                    self.text(&when, &self.fonts.tiny, Rect::new(cx + 44.0, top + 1.0, 92.0, 16.0), look.muted, f);
+                }
+                let rail = Rect::new(cx, top + 20.0, 130.0, 4.0);
+                self.fill(rail, 2.0, look.rail, f);
+                let c = if left <= 15 { DANGER } else { self.accent(v, 0.55) };
+                self.fill(Rect { w: rail.w * f32::from(left) / 100.0, ..rail }, 2.0, c, f);
+            }
+        }
+    }
+
     fn claude_page(&self, v: &View, hits: &mut Vec<Hit>) {
         let (x, y, f) = (30.0, v.shape.y + 14.0, v.fade);
         let look = self.look.get();
@@ -1934,6 +2000,9 @@ impl Renderer {
             self.fill(rail, 2.0, look.rail, f);
             let c = if q.left <= 15 { DANGER } else { self.accent(v, 0.55) };
             self.fill(Rect::new(rail.x, rail.y, rail.w * f32::from(q.left) / 100.0, rail.h), 2.0, c, f);
+            if q.resets == 0 {
+                continue;
+            }
             let when = claude::sure::span(q.resets.saturating_sub(now), english());
             let when = format!("{} {when}", t("yenilenmeye"));
             self.text(&when, &self.fonts.tiny, Rect::new(x, top + 27.0, w, 16.0), look.muted, f);
@@ -2891,8 +2960,10 @@ impl Renderer {
             self.text(BOX, &self.fonts.icon, Rect::new(x, mid - 34.0, w, 30.0), self.accent(v, 0.55), f);
             let hint = t("Dosyaları ekranın üstündeki çizgiye sürükle, burada bekler.");
             self.text(hint, &self.fonts.center, Rect::new(x, mid, w, 24.0), look.muted, f);
-            let r = Rect::new(x + w / 2.0 - 70.0, mid + 36.0, 140.0, 28.0);
+            let r = Rect::new(x + w / 2.0 - 148.0, mid + 36.0, 140.0, 28.0);
             self.pill(t("Telefondan al"), Action::PhonePage, false, r, v, hits);
+            // Rafta dosya yokken de linkten indirilebilsin.
+            self.pill(t("Linkten indir"), Action::ConvertPage, false, Rect { x: r.x + 156.0, ..r }, v, hits);
             return;
         }
         let title = format!("{} {}", v.shelf.len(), t("dosya rafta"));
@@ -3025,6 +3096,20 @@ impl Renderer {
         let look = self.look.get();
         self.text(t("Dönüştür"), &self.fonts.header, Rect::new(x, y, 120.0, 26.0), look.muted, f);
         self.pill(t("Geri"), Action::ConvertPage, false, Rect::new(x + w - 70.0, y, 70.0, 26.0), v, hits);
+        for (i, (label, recipe)) in [("MP3", Recipe::Mp3), ("MP4", Recipe::Mp4)].into_iter().enumerate() {
+            let r = Rect::new(x + 478.0 + i as f32 * 96.0, y, 90.0, 26.0);
+            self.pill(label, Action::FromLink(recipe), false, r, v, hits);
+        }
+        let area = Rect::new(x + 92.0, y, 378.0, 26.0);
+        self.fill(area, 8.0, if v.hover == Some(Action::LinkBox) { look.rail } else { look.faint }, f);
+        let (text, colour) = if v.link.is_empty() {
+            (t("YouTube linkini kopyala, yapıştırmak için buraya tıkla"), look.muted)
+        } else {
+            (v.link.trim_start_matches("https://"), look.text)
+        };
+        let inside = Rect::new(area.x + 10.0, area.y, area.w - 20.0, area.h);
+        self.text(text, &self.fonts.small, inside, colour, f);
+        hits.push(Hit { area, track: area, action: Action::LinkBox });
         let files: Vec<(usize, &String)> =
             v.shelf.iter().enumerate().filter(|p| convert::Kind::of(p.1).is_some()).collect();
         let note = Rect::new(x, y + 304.0, w, 20.0);
@@ -3037,8 +3122,12 @@ impl Renderer {
         );
         if files.is_empty() {
             let hint = t("Rafta dönüştürülebilir dosya yok. Video, ses, resim veya GIF bırak.");
-            self.text(hint, &self.fonts.center, Rect::new(x, y + 140.0, w, 24.0), look.muted, f);
-            return;
+            self.text(hint, &self.fonts.center, Rect::new(x, y + 100.0, w, 24.0), look.muted, f);
+            let hint = t("YouTube'dan indirmek için linki yukarıdaki kutuya yapıştır, MP3 ya da MP4'e bas.");
+            self.text(hint, &self.fonts.center, Rect::new(x, y + 130.0, w, 24.0), look.muted, f);
+            if v.convert.is_none() {
+                return;
+            }
         }
         const ROWS: usize = 8;
         let from = v.scroll.min(last_scroll(files.len(), ROWS));
@@ -3056,8 +3145,10 @@ impl Renderer {
         }
 
         let (x, w) = (384.0, 386.0);
-        self.text(t("Neye dönüşsün?"), &self.fonts.header, Rect::new(x, y + 34.0, w, 24.0), look.muted, f);
-        match convert::Kind::of(v.convert_pick) {
+        if !files.is_empty() {
+            self.text(t("Neye dönüşsün?"), &self.fonts.header, Rect::new(x, y + 34.0, w, 24.0), look.muted, f);
+        }
+        match convert::Kind::of(v.convert_pick).filter(|_| !files.is_empty()) {
             Some(kind) => {
                 for (i, recipe) in kind.recipes().iter().enumerate() {
                     let at = ((i % 3) as f32, (i / 3) as f32);
@@ -3065,6 +3156,7 @@ impl Renderer {
                     self.pill(recipe.title(), Action::Convert(*recipe), false, r, v, hits);
                 }
             }
+            None if files.is_empty() => {}
             None => {
                 let hint = t("Dosya seç, sonra neye dönüşeceğine tıkla.");
                 self.text(hint, &self.fonts.small, Rect::new(x, y + 64.0, w, 24.0), look.muted, f);
@@ -3075,11 +3167,14 @@ impl Renderer {
         self.fill(card, 12.0, look.faint, f);
         let line = Rect::new(x + 14.0, card.y + 8.0, w - 28.0, 22.0);
         let low = Rect::new(x + 14.0, card.y + 46.0, 150.0, 28.0);
-        let what = format!("{} → {}", phone::file_name(&s.file), s.recipe.title());
+        let linked = convert::youtube(&s.file).is_some();
+        let from = if linked { "YouTube".to_string() } else { phone::file_name(&s.file) };
+        let what = format!("{from} → {}", s.recipe.title());
         use convert::State;
         match &s.state {
             State::Running(p) => {
-                self.text(&format!("{}: {what}", t("Dönüştürülüyor")), &self.fonts.small, line, look.text, f);
+                let doing = if linked { t("İndiriliyor") } else { t("Dönüştürülüyor") };
+                self.text(&format!("{doing}: {what}"), &self.fonts.small, line, look.text, f);
                 let rail = Rect::new(line.x, card.y + 36.0, line.w, 5.0);
                 self.fill(rail, 2.5, look.rail, f);
                 self.fill(Rect { w: (rail.w * *p as f32 / 100.0).max(6.0), ..rail }, 2.5, self.accent(v, 0.55), f);
@@ -3092,6 +3187,15 @@ impl Renderer {
                 let text = format!("{}: {} ({})", t("Hazır"), phone::file_name(path), phone::size_text(size));
                 self.text(&text, &self.fonts.small, line, self.accent(v, 0.55), f);
                 self.pill(t("Klasörde göster"), Action::ConvertShow, false, low, v, hits);
+            }
+            State::NoLink => {
+                let text = t("Panoda YouTube linki yok. Önce linki kopyala.");
+                self.text(text, &self.fonts.small, line, look.text, f);
+            }
+            State::NoDownloader => {
+                let text = t("Bunun için ücretsiz yt-dlp programı gerekiyor.");
+                self.text(text, &self.fonts.small, line, look.text, f);
+                self.pill(t("yt-dlp kur"), Action::DownloaderInstall, false, low, v, hits);
             }
             State::Missing => {
                 let text = t("Bunun için ücretsiz FFmpeg programı gerekiyor.");
@@ -3861,6 +3965,7 @@ mod tests {
             ("54-discord-kanallar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("55-discord-sunucular", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("57-claude", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
+            ("58-kart", Mode::Card, Some(&track), &full, Theme::Purple, loud, None),
             ("56-kisayollar", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("51-ozellikler", Mode::Panel, Some(&track), &full, Theme::Purple, loud, None),
             ("51-serit-ses", Mode::Strip, Some(&track), &full, Theme::Purple, loud, None),
@@ -4145,7 +4250,7 @@ mod tests {
                     "21-araclar" => Tab::Tools,
                     "23-odak-plan" | "24-odak" | "27-kurallar" | "29-rapor" | "30-birakma" | "31-takvim" | "32-sonuc" | "33-notion" | "34-notion-bagli" | "35-atla" | "36-ada" | "37-ada-gece" | "38-ada-firtina" | "39-ada-ilk" => Tab::Focus,
                     "10-raf" | "11-raf-bos" | "40-telefon" | "41-donustur" => Tab::Shelf,
-                    "56-kisayollar" | "57-claude" => Tab::Apps,
+                    "56-kisayollar" | "57-claude" | "58-kart" => Tab::Apps,
                     "47-discord" | "48-discord-izin" | "49-discord-ses" | "50-discord-bos" | "54-discord-kanallar" | "55-discord-sunucular" => Tab::Discord,
                     "12-tema" | "51-ozellikler" => Tab::Look,
                     _ => Tab::Home,
@@ -4204,14 +4309,15 @@ mod tests {
                 messages: if ["49-discord-ses", "54-discord-kanallar"].contains(&name) { &messages } else { &[] },
                 unread: name == "3-panel",
                 shortcuts: if name == "56-kisayollar" { &pins } else { &[] },
-                claude: if name.starts_with("56-") || name == "57-claude" { &accounts } else { &[] },
+                claude: if name.starts_with("56-") || ["57-claude", "58-kart"].contains(&name) { &accounts } else { &[] },
                 claude_open: name == "57-claude",
-                quota: if name == "57-claude" { &quotas } else { &[] },
+                quota: if ["57-claude", "58-kart"].contains(&name) { &quotas } else { &[] },
                 message_popups: name != "50-discord-bos",
                 code: (name == "43-mail-bagli").then_some("482913"),
                 phone_url: "http://192.168.1.34:51877/kX7mQ2vR9tBnW4sL/",
                 phone: &on_phone,
                 phone_skip: &shelf[1..2],
+                link: if name == "41-donustur" { "https://youtu.be/aqz-KE-bpKQ" } else { "" },
                 convert_pick: &pick("D:\\Videolar\\tatil videosu.mp4", "D:\\Videos\\holiday.mp4"),
                 convert: Some(&converting),
                 moving: false,
@@ -4305,6 +4411,9 @@ mod tests {
             assert_eq!(has(Action::IslandPage), v.island.is_some() || ["23-odak-plan", "24-odak", "30-birakma", "35-atla"].contains(&name), "{name}");
             assert_eq!((has(Action::MailConnect), has(Action::MailCopy)), (name == "42-mail", name == "43-mail-bagli"), "{name}");
             assert_eq!(has(Action::PhoneToggle(1)), name == "40-telefon", "{name}");
+            if name == "11-raf-bos" {
+                assert!(has(Action::ConvertPage), "boş raftan da linkten indirilebilmeli");
+            }
             assert_eq!((has(Action::Convert(Recipe::Mp3)), has(Action::ConvertStop)), (name == "41-donustur", name == "41-donustur"), "{name}");
             assert_eq!(has(Action::SkipYes), name == "35-atla", "{name}");
             assert_eq!(has(Action::MarksSave), name == "32-sonuc", "{name}");

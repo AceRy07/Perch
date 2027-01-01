@@ -194,6 +194,10 @@ fn quote_commas(arg: String) -> String {
 pub enum State {
     /// FFmpeg kurulu değil.
     Missing,
+    /// Linkten indiren yt-dlp kurulu değil.
+    NoDownloader,
+    /// Panoda YouTube linki yok.
+    NoLink,
     Running(u8),
     Done(String),
     Failed,
@@ -212,6 +216,8 @@ pub struct Status {
 struct Slot {
     child: Option<Child>,
     stop: bool,
+    /// İndiriciler kendi alt programlarını açar, durdururken onlar da kapatılmalı.
+    tree: bool,
 }
 
 pub struct Converter {
@@ -227,10 +233,18 @@ impl Converter {
         let job = Job::new();
         std::thread::spawn(move || {
             for (file, recipe) in rx {
-                mine.lock().unwrap().stop = false;
+                {
+                    let mut s = mine.lock().unwrap();
+                    s.stop = false;
+                    s.tree = youtube(&file).is_some();
+                }
                 let tell = |state| publish(Status { file: file.clone(), recipe, state });
                 tell(State::Running(0));
-                let end = run(&file, recipe, &mine, job.as_ref(), &|p| tell(State::Running(p)));
+                let progress = |p| tell(State::Running(p));
+                let end = match youtube(&file) {
+                    Some(link) => download(&link, recipe, &mine, job.as_ref(), &progress),
+                    None => run(&file, recipe, &mine, job.as_ref(), &progress),
+                };
                 tell(end);
             }
         });
@@ -244,7 +258,13 @@ impl Converter {
     pub fn cancel(&self) {
         let mut slot = self.slot.lock().unwrap();
         slot.stop = true;
+        let tree = slot.tree;
         if let Some(c) = slot.child.as_mut() {
+            if tree {
+                let id = c.id().to_string();
+                let mut kill = Command::new("taskkill");
+                let _ = kill.args(["/T", "/F", "/PID", &id]).creation_flags(HIDDEN_AND_POLITE).status();
+            }
             let _ = c.kill();
         }
     }
@@ -276,17 +296,33 @@ unsafe impl Send for Job {}
 
 /// PATH'teki veya Perch'in yanındaki ffmpeg.exe.
 pub fn ffmpeg() -> Option<PathBuf> {
+    program("ffmpeg.exe")
+}
+
+fn program(name: &str) -> Option<PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf()));
     let paths = std::env::var_os("PATH").unwrap_or_default();
     // Yeni kurulan programı, açık olan bar eski PATH'le de bulsun.
-    let winget = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join(r"Microsoft\WinGet\Links"));
-    beside.into_iter().chain(std::env::split_paths(&paths)).chain(winget).map(|d| d.join("ffmpeg.exe")).find(|p| p.is_file())
+    let winget = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join(r"Microsoft\WinGet"));
+    let links = winget.as_ref().map(|w| w.join("Links"));
+    // Windows kısayol kurmaya izin vermediyse program yalnızca kendi paket klasöründe durur.
+    let packages = winget.and_then(|w| std::fs::read_dir(w.join("Packages")).ok()).into_iter().flatten().flatten().map(|e| e.path());
+    let known = beside.into_iter().chain(std::env::split_paths(&paths)).chain(links);
+    known.chain(packages).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
 /// Windows'un paket yöneticisini, ne yaptığı görünsün diye kendi penceresinde açar.
 pub fn install_ffmpeg() {
+    winget("Gyan.FFmpeg");
+}
+
+pub fn install_downloader() {
+    winget("yt-dlp.yt-dlp");
+}
+
+fn winget(id: &str) {
     const NEW_CONSOLE: u32 = 0x10;
-    let args = ["install", "--id", "Gyan.FFmpeg", "-e", "--source", "winget"];
+    let args = ["install", "--id", id, "-e", "--source", "winget"];
     let _ = Command::new("winget").args(args).creation_flags(NEW_CONSOLE).spawn();
 }
 
@@ -294,6 +330,96 @@ fn command(exe: &Path) -> Command {
     let mut c = Command::new(exe);
     c.creation_flags(HIDDEN_AND_POLITE).stdin(Stdio::null()).arg("-hide_banner");
     c
+}
+
+/// Yalnızca tek bir YouTube adresi kabul edilir: boşluksuz ve bilinen bir siteden.
+pub fn youtube(text: &str) -> Option<String> {
+    let link = text.trim();
+    let rest = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://")).unwrap_or(link);
+    let (host, path) = rest.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").or_else(|| host.strip_prefix("m.")).unwrap_or(&host);
+    let known = ["youtube.com", "music.youtube.com", "youtu.be"].contains(&host);
+    let clean = !path.is_empty() && !link.chars().any(|c| c.is_whitespace() || c.is_control());
+    (known && clean).then(|| format!("https://{rest}"))
+}
+
+/// yt-dlp ile İndirilenler\Perch'e indirir. Yarım parçalar geçici klasörde kalır.
+fn download(link: &str, recipe: Recipe, slot: &Mutex<Slot>, job: Option<&Job>, progress: &dyn Fn(u8)) -> State {
+    let Some(ffmpeg) = ffmpeg() else { return State::Missing };
+    let Some(exe) = program("yt-dlp.exe") else { return State::NoDownloader };
+    let folder = downloads().join("Perch");
+    let parts = std::env::temp_dir().join(format!("perch-indir-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&folder);
+    let mut c = Command::new(exe);
+    c.creation_flags(HIDDEN_AND_POLITE).stdin(Stdio::null());
+    c.args(["--ignore-config", "--no-playlist", "--newline", "--progress", "--encoding", "utf-8"]);
+    c.args(["--progress-template", "download:P %(progress._percent_str)s", "--print", "after_move:F %(filepath)s"]);
+    c.args(["-o", "%(title).100B [%(id)s].%(ext)s"]);
+    c.arg("--ffmpeg-location").arg(&ffmpeg);
+    // Yeni kurulduysa barın eski PATH'inde yoktur, yeri açıkça söylenir.
+    if let Some(deno) = program("deno.exe") {
+        c.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
+    }
+    c.arg("-P").arg(&folder).arg("-P").arg(format!("temp:{}", parts.display()));
+    if recipe == Recipe::Mp3 {
+        c.args(["-x", "--audio-format", "mp3", "--audio-quality", "192K"]);
+    } else {
+        // Her yerde açılsın diye 1080p'ye kadar H.264 ve AAC seçilir.
+        c.args(["-S", "res:1080,vcodec:h264,acodec:aac", "--merge-output-format", "mp4", "--remux-video", "mp4"]);
+    }
+    c.arg("--").arg(link);
+    let end = fetch(c, slot, job, progress);
+    // Kendi açtığımız geçici klasör.
+    let _ = std::fs::remove_dir_all(&parts);
+    end
+}
+
+fn fetch(mut c: Command, slot: &Mutex<Slot>, job: Option<&Job>, progress: &dyn Fn(u8)) -> State {
+    let Ok(mut child) = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return State::Failed };
+    if let Some(j) = job {
+        j.add(&child);
+    }
+    let Some(out) = child.stdout.take() else { return State::Failed };
+    {
+        let mut s = slot.lock().unwrap();
+        if s.stop {
+            let _ = child.kill();
+        }
+        s.child = Some(child);
+    }
+    let mut file = String::new();
+    let mut last = 0;
+    for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim_end();
+        if let Some(path) = line.strip_prefix("F ") {
+            file = path.to_string();
+        } else if let Some(p) = percent_of(line)
+            && p != last
+        {
+            last = p;
+            progress(p);
+        }
+    }
+    let (ended, stopped) = {
+        let mut s = slot.lock().unwrap();
+        (s.child.take(), s.stop)
+    };
+    let ok = ended.and_then(|mut c| c.wait().ok()).is_some_and(|s| s.success());
+    if stopped {
+        State::Cancelled
+    } else if ok && Path::new(&file).is_file() {
+        State::Done(file)
+    } else {
+        State::Failed
+    }
+}
+
+/// "P  45.2%" satırındaki yüzde; bitti demek için dosyanın kendisi beklenir.
+fn percent_of(line: &str) -> Option<u8> {
+    let number = line.strip_prefix("P ")?.trim().strip_suffix('%')?;
+    Some(number.parse::<f32>().ok()?.clamp(0.0, 99.0) as u8)
 }
 
 /// "Duration: 00:01:02.50" satırından saniye.
@@ -404,6 +530,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_youtube_links_are_downloaded() {
+        assert_eq!(youtube(" https://youtu.be/abc123\n"), Some("https://youtu.be/abc123".into()));
+        assert_eq!(youtube("www.youtube.com/watch?v=a&t=5"), Some("https://www.youtube.com/watch?v=a&t=5".into()));
+        assert!(youtube("https://music.youtube.com/watch?v=a").is_some());
+        for no in ["https://example.com/youtube.com/a", "https://youtube.com.evil.io/a", "--exec calc", "youtu.be/a b", "https://youtube.com/", "merhaba"] {
+            assert_eq!(youtube(no), None, "{no}");
+        }
+        assert_eq!((percent_of("P  45.2%"), percent_of("P 100%"), percent_of("[ffmpeg] x")), (Some(45), Some(99), None));
+    }
+
+    /// Kurulu yt-dlp'nin barın verdiği seçenekleri tanıdığını dener, hiçbir şey indirmez:
+    /// cargo test araclar -- --ignored
+    #[test]
+    #[ignore]
+    fn araclar_bulunur() {
+        assert!(ffmpeg().is_some() && program("yt-dlp.exe").is_some() && program("deno.exe").is_some());
+    }
+
+    #[test]
     fn kinds_and_arguments() {
         assert_eq!(Kind::of(r"C:\a\Film.MP4"), Some(Kind::Video));
         assert_eq!((Kind::of("a.txt"), Kind::of("a")), (None, None));
@@ -450,7 +595,7 @@ mod tests {
         // Başlamadan ve ortasında durdurma: ikisi de yarım dosya bırakmaz.
         let long = make("uzun.mp4", "-f lavfi -i testsrc2=s=1280x720:r=30:d=60 -preset ultrafast");
         for wait in [0, 60, 1500] {
-            let slot = Mutex::new(Slot { child: None, stop: wait == 0 });
+            let slot = Mutex::new(Slot { child: None, stop: wait == 0, tree: false });
             let end = std::thread::scope(|s| {
                 let work = s.spawn(|| run(&long, Recipe::Shorts, &slot, Job::new().as_ref(), &|_| {}));
                 std::thread::sleep(std::time::Duration::from_millis(wait));

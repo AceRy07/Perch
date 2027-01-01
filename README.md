@@ -49,9 +49,11 @@ While it is a line it uses no measurable processor time.
 | **Shortcuts** | Your favourite apps, files and sites one click away; a running app comes to the front instead of starting again. Pin from Search or add a copied link (up to 18). With Claude desktop installed, a **Claude** page lists recent Code chats; with Prism meters on, it also shows each account's remaining 5-hour and weekly limit. Only files on your PC are read. With Antigravity installed, its quota shows in its own column (via `agy usage`). |
 | **Send to phone** | Scan a QR code and download the files on the shelf over your own Wi-Fi, or send files back. Nothing leaves your network. |
 | **Convert** | Video, sound, pictures and GIFs, using [FFmpeg](https://ffmpeg.org) if you have it. |
+| **YouTube to MP3/MP4** | Copy a link, open Convert and press a button. Uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) and FFmpeg. For your own videos or ones you are allowed to download. |
 | **Blender** | The line fills up while a render runs, and tells you when it is done. Blender running without a window, for example from an AI agent, shows its project, step and time. |
 | **Focus** | A study plan with a clock, a daily report, and a small island that grows as you study. Closes the apps you block, silences notifications, and with the small browser extension in the `eklenti` folder also closes Instagram and YouTube Shorts. |
 | **Looks** | Four themes, six colours, and backgrounds that move with the sound. |
+| **Limit card** (Pause key) | What is left of your Claude and Antigravity limits in one small card. |
 
 ![Backgrounds](docs/looks.png)
 
